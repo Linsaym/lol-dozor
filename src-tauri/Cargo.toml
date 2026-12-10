@@ -1,6 +1,6 @@
 [package]
 name = "lol-dozor"
-version = "0.2.1"
+version = "0.2.2"
 description = "LoL Dozor desktop application"
 edition = "2024"
 
