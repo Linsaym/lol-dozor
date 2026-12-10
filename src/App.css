@@ -121,14 +121,7 @@ img {
   font-weight: 700;
 }
 .brand-icon {
-  display: grid;
-  width: 37px;
-  height: 37px;
-  place-items: center;
-  border: 1px solid #785035;
-  background: #3c2c23;
-  border-radius: 9px;
-  color: var(--copper-light);
+  flex: none;
 }
 .sidebar nav,
 .source {
@@ -1298,9 +1291,6 @@ main {
   .brand-icon {
     width: 30px;
     height: 30px;
-  }
-  .brand-icon svg {
-    width: 18px;
   }
   .sidebar nav,
   .source {

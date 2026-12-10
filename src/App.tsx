@@ -6,7 +6,6 @@ import {
   Check,
   ChevronRight,
   CircleAlert,
-  Crosshair,
   ExternalLink,
   FlaskConical,
   Gamepad2,
@@ -79,9 +78,13 @@ function preference(key: string, fallback: boolean) {
 function Brand() {
   return (
     <div className="brand">
-      <span className="brand-icon">
-        <Crosshair size={23} strokeWidth={1.9} />
-      </span>
+      <img
+        className="brand-icon"
+        src="/logo.png"
+        alt=""
+        width={37}
+        height={37}
+      />
       <span>
         LoL <b>Dozor</b>
       </span>
