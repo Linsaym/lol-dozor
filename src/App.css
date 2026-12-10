@@ -91,16 +91,62 @@ img {
 }
 
 .shell {
+  --window-bar-height: 0px;
   display: grid;
   grid-template-columns: 214px minmax(0, 1fr);
   min-height: 100vh;
 }
+.shell.desktop {
+  --window-bar-height: 32px;
+  padding-top: var(--window-bar-height);
+}
+.window-bar {
+  position: fixed;
+  z-index: 3;
+  inset: 0 0 auto;
+  height: var(--window-bar-height);
+  display: flex;
+  background: #171a18;
+  border-bottom: 1px solid var(--line);
+  user-select: none;
+}
+.window-drag-area {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  padding-inline: 12px;
+  color: var(--red);
+  font-size: 12px;
+  app-region: drag;
+}
+.window-bar button {
+  width: 44px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+}
+.window-bar button:hover {
+  background: var(--surface-raised);
+  color: var(--text);
+}
+.window-bar button:focus-visible {
+  outline-offset: -3px;
+}
+.window-bar .window-close:hover {
+  background: #9c3938;
+  color: white;
+}
 .sidebar {
-  height: 100dvh;
+  height: calc(100dvh - var(--window-bar-height));
   position: sticky;
-  top: 0;
+  top: var(--window-bar-height);
   display: flex;
   flex-direction: column;
+  overflow-y: auto;
   padding: 24px 14px 17px;
   background: #181b19;
   border-right: 1px solid #2e3431;
@@ -108,9 +154,8 @@ img {
 .brand {
   display: flex;
   align-items: center;
-  gap: 11px;
-  padding: 0 7px;
-  margin-bottom: 35px;
+  gap: 8px;
+  margin-bottom: 27px;
   font-size: 22px;
   letter-spacing: -0.85px;
   font-weight: 650;
@@ -223,7 +268,7 @@ img {
 .topbar {
   z-index: 2;
   position: sticky;
-  top: 0;
+  top: var(--window-bar-height);
   min-height: 58px;
   display: flex;
   justify-content: space-between;
@@ -398,13 +443,6 @@ main {
   font-size: 19px;
   font-weight: 670;
   letter-spacing: -0.028em;
-}
-.section-note {
-  color: var(--subtle);
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.115em;
-  text-align: right;
 }
 .team-grid {
   display: grid;
@@ -978,7 +1016,7 @@ main {
   border-color: #425c4d;
   background: #293e34;
 }
-.planned {
+.preparation {
   margin-top: 23px;
 }
 .automation {
@@ -1063,9 +1101,11 @@ main {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
+  border: 0;
   border-top: 1px solid var(--line);
-  margin-top: 13px;
-  padding-top: 11px;
+  margin: 13px 0 0;
+  padding: 11px 0 0;
+  min-width: 0;
 }
 .priorities h3 {
   font-size: 13px;
@@ -1220,6 +1260,13 @@ main {
   .shell {
     grid-template-columns: 178px minmax(0, 1fr);
   }
+  .brand {
+    font-size: 18px;
+  }
+  .brand-icon {
+    width: 48px;
+    height: 48px;
+  }
   main,
   .topbar {
     padding-inline: 19px;
@@ -1249,7 +1296,11 @@ main {
     padding-inline: 9px;
   }
   .brand {
-    padding-inline: 4px;
+    justify-content: center;
+  }
+  .brand-icon {
+    width: 43px;
+    height: 43px;
   }
   .brand > span:last-child,
   .sidebar button span,
@@ -1274,6 +1325,7 @@ main {
   .sidebar {
     position: static;
     height: auto;
+    overflow: visible;
     padding: 9px 12px;
     display: flex;
     align-items: center;
@@ -1289,8 +1341,8 @@ main {
     font-size: 17px;
   }
   .brand-icon {
-    width: 30px;
-    height: 30px;
+    width: 40px;
+    height: 40px;
   }
   .sidebar nav,
   .source {

@@ -1,14 +1,20 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main",
-  "description": "Read-only League integration and Riot key management for the main window",
+  "description": "League integration, Riot key management and main window controls",
   "windows": ["main"],
   "permissions": [
+    "core:window:allow-close",
+    "core:window:allow-minimize",
+    "core:window:allow-start-dragging",
+    "core:window:allow-internal-toggle-maximize",
     "allow-client-snapshot",
+    "allow-set-auto-accept",
     "allow-key-status",
     "allow-save-key",
     "allow-check-key",
     "allow-player-stats",
+    "allow-account-profile",
     "allow-open-reference"
   ]
 }

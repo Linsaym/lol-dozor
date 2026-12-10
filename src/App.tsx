@@ -22,8 +22,11 @@ import {
   Shield,
   Swords,
   Unplug,
+  UserRound,
 } from "lucide-react";
+import Account, { AccountSettings, savedAccount } from "./Account";
 import Analytics, { type LinkHandler } from "./Analytics";
+import brandMask from "./assets/brand-mask.png";
 import { demoCatalog, gameImage, useCatalog } from "./catalog";
 import { demoDraft, demoMatch, demoStats } from "./demo";
 import Draft, { type DraftSelection } from "./Draft";
@@ -35,17 +38,21 @@ import {
   issueText,
   openReference,
   saveKey,
+  setAutoAccept,
+  type AccountIdentity,
   type KeyStatus,
 } from "./game";
 import { useLeagueClient, useMatchStats } from "./live";
+import WindowBar from "./WindowBar";
 import "./App.css";
 
-type Page = "overview" | "draft" | "analytics" | "settings";
+type Page = "overview" | "draft" | "analytics" | "account" | "settings";
 
 const routes = [
   { page: "overview", label: "Обзор", icon: LayoutDashboard },
   { page: "draft", label: "Драфт", icon: Layers3 },
   { page: "analytics", label: "Аналитика", icon: Swords },
+  { page: "account", label: "Аккаунт", icon: UserRound },
   { page: "settings", label: "Настройки", icon: Settings2 },
 ] as const;
 
@@ -80,10 +87,10 @@ function Brand() {
     <div className="brand">
       <img
         className="brand-icon"
-        src="/logo.png"
+        src={brandMask}
         alt=""
-        width={37}
-        height={37}
+        width={56}
+        height={56}
       />
       <span>
         LoL <b>Dozor</b>
@@ -92,32 +99,52 @@ function Brand() {
   );
 }
 
-function PlannedControls() {
+function PreparationControls({
+  autoAccept,
+  demo,
+  onAutoAccept,
+}: {
+  autoAccept: boolean;
+  demo: boolean;
+  onAutoAccept: (enabled: boolean) => void;
+}) {
   return (
-    <section className="planned">
+    <section className="preparation">
       <div className="section-heading">
         <div className="section-title">
           <ListOrdered size={20} />
           <h2>Подготовка к игре</h2>
         </div>
-        <span className="section-note">ЗАПЛАНИРОВАНО</span>
       </div>
-      <fieldset className="panel automation" disabled>
-        <legend className="sr-only">Запланированные функции</legend>
+      <div className="panel automation">
         <label className="auto-accept">
           <span className="feature-icon">
             <Gamepad2 size={19} />
           </span>
           <span>
             <strong>Автопринятие матча</strong>
-            <small>Подтверждать найденный матч автоматически</small>
+            <small id="auto-accept-description">
+              {!desktop
+                ? "Доступно в приложении Windows"
+                : demo
+                  ? "Приостановлено в режиме демонстрации"
+                  : "Подтверждать найденный матч автоматически"}
+            </small>
           </span>
           <span className="toggle">
-            <input type="checkbox" aria-label="Автопринятие матча" />
+            <input
+              type="checkbox"
+              aria-label="Автопринятие матча"
+              aria-describedby="auto-accept-description"
+              checked={autoAccept}
+              disabled={!desktop || demo}
+              onChange={(event) => onAutoAccept(event.currentTarget.checked)}
+            />
             <span />
           </span>
         </label>
-        <div className="priorities">
+        <fieldset className="priorities" disabled>
+          <legend className="sr-only">Запланированные функции</legend>
           {[
             ["Чемпионы", "Основной чемпион", "Запасной чемпион"],
             ["Баны", "Основной бан", "Запасной бан"],
@@ -136,8 +163,8 @@ function PlannedControls() {
               </div>
             </div>
           ))}
-        </div>
-      </fieldset>
+        </fieldset>
+      </div>
     </section>
   );
 }
@@ -148,20 +175,24 @@ function Overview({
   account,
   error,
   demo,
+  autoAccept,
   hasMatch,
   onDraft,
   onAnalytics,
   onDemo,
+  onAutoAccept,
 }: {
   phase: string;
   connected: boolean;
   account: string;
   error: boolean;
   demo: boolean;
+  autoAccept: boolean;
   hasMatch: boolean;
   onDraft?: () => void;
   onAnalytics: () => void;
   onDemo: () => void;
+  onAutoAccept: (enabled: boolean) => void;
 }) {
   return (
     <>
@@ -227,18 +258,28 @@ function Overview({
           )}
         </div>
       </section>
-      <PlannedControls />
+      <PreparationControls
+        autoAccept={autoAccept}
+        demo={demo}
+        onAutoAccept={onAutoAccept}
+      />
     </>
   );
 }
 
 function Preferences({
+  identity,
+  defaultPlatform,
+  onSaveAccount,
   keyStatus,
   compact,
   onCompact,
   updateKey,
   onLink,
 }: {
+  identity: AccountIdentity | null;
+  defaultPlatform: string;
+  onSaveAccount: (identity: AccountIdentity | null) => void;
   keyStatus: KeyStatus;
   compact: boolean;
   onCompact: () => void;
@@ -275,8 +316,13 @@ function Preferences({
     <>
       <header className="page-heading">
         <h1>Настройки</h1>
-        <p>Подключение к Riot API и отображение аналитики</p>
+        <p>Аккаунт, подключение к Riot API и отображение аналитики</p>
       </header>
+      <AccountSettings
+        identity={identity}
+        defaultPlatform={defaultPlatform}
+        onSave={onSaveAccount}
+      />
       <section className="panel preferences" aria-labelledby="riot-settings">
         <div className="settings-heading">
           <span className="feature-icon">
@@ -400,10 +446,15 @@ function Preferences({
 }
 
 export default function App() {
+  const [identity, setIdentity] = useState(savedAccount);
   const [demoSetting, setDemoSetting] = useState(() =>
     preference("demo", !desktop),
   );
   const [compact, setCompact] = useState(() => preference("compact", false));
+  const [autoAccept, setAutoAcceptSetting] = useState(() =>
+    preference("autoAccept", false),
+  );
+  const [autoAcceptError, setAutoAcceptError] = useState(false);
   const [navigation, setNavigation] = useState<{
     page: Page;
     stage: string;
@@ -451,7 +502,9 @@ export default function App() {
         ? "match:loading"
         : "idle";
   const page =
-    navigation?.page === "settings" || navigation?.stage === stage
+    navigation?.page === "settings" ||
+    navigation?.page === "account" ||
+    navigation?.stage === stage
       ? navigation.page
       : game || matchLoading
         ? "analytics"
@@ -473,6 +526,22 @@ export default function App() {
         .then(setKey)
         .catch(() => undefined);
   }, []);
+  const autoAcceptEnabled = autoAccept && !demo;
+  useEffect(() => {
+    if (!desktop) return;
+    let disposed = false;
+    void setAutoAccept(autoAcceptEnabled).then(
+      () => {
+        if (!disposed) setAutoAcceptError(false);
+      },
+      () => {
+        if (!disposed) setAutoAcceptError(true);
+      },
+    );
+    return () => {
+      disposed = true;
+    };
+  }, [autoAcceptEnabled]);
   const visibleCatalog = demo ? demoCatalog : catalog;
   const phase = error
     ? "Ошибка связи"
@@ -499,6 +568,10 @@ export default function App() {
     setCompact(!compact);
     localStorage.setItem("dozor.compact", String(!compact));
   };
+  const updateAutoAccept = (enabled: boolean) => {
+    localStorage.setItem("dozor.autoAccept", String(enabled));
+    setAutoAcceptSetting(enabled);
+  };
   const handleLink: LinkHandler = (event) => {
     if (!desktop) return;
     event.preventDefault();
@@ -508,7 +581,10 @@ export default function App() {
     );
   };
   return (
-    <div className={`shell${compact ? " compact" : ""}`}>
+    <div
+      className={`shell${desktop ? " desktop" : ""}${compact ? " compact" : ""}`}
+    >
+      {desktop && <WindowBar />}
       <aside className="sidebar">
         <Brand />
         <nav aria-label="Разделы">
@@ -602,6 +678,12 @@ export default function App() {
           </div>
         </header>
         <main>
+          {autoAcceptError && (
+            <div role="alert" className="notice">
+              <CircleAlert size={17} /> Не удалось применить настройку
+              автопринятия матча.
+            </div>
+          )}
           {linkError && (
             <div role="alert" className="notice">
               <ExternalLink size={17} /> Не удалось открыть системный браузер.
@@ -616,10 +698,21 @@ export default function App() {
           )}
           {page === "settings" ? (
             <Preferences
+              identity={identity}
+              defaultPlatform={snapshot?.platform ?? ""}
+              onSaveAccount={setIdentity}
               keyStatus={key}
               updateKey={setKey}
               compact={compact}
               onCompact={toggleCompact}
+              onLink={handleLink}
+            />
+          ) : page === "account" ? (
+            <Account
+              identity={identity}
+              keyStatus={key}
+              catalog={catalog}
+              onSettings={() => jump("settings")}
               onLink={handleLink}
             />
           ) : page === "overview" ? (
@@ -629,10 +722,12 @@ export default function App() {
               account={snapshot?.account ?? ""}
               error={error}
               demo={demo}
+              autoAccept={autoAccept}
               hasMatch={Boolean(game)}
               onDraft={draftActive ? () => jump("draft") : undefined}
               onAnalytics={() => jump("analytics")}
               onDemo={() => switchMode(true)}
+              onAutoAccept={updateAutoAccept}
             />
           ) : page === "draft" ? (
             <Draft

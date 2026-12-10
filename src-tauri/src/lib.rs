@@ -5,7 +5,7 @@ use reqwest::{Client, Url, redirect::Policy};
 use std::{path::PathBuf, time::Duration};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_opener::OpenerExt;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use zeroize::Zeroizing;
 
 struct Dozor {
@@ -13,6 +13,15 @@ struct Dozor {
     riot: riot::Riot,
     key_path: PathBuf,
     current: Mutex<client::Snapshot>,
+    auto_accept: watch::Sender<bool>,
+}
+
+#[tauri::command]
+fn set_auto_accept(state: State<'_, Dozor>, enabled: bool) -> Result<(), riot::Issue> {
+    state
+        .auto_accept
+        .send(enabled)
+        .map_err(|_| riot::Issue::Unavailable)
 }
 
 #[tauri::command]
@@ -67,6 +76,20 @@ async fn player_stats(
         .await
 }
 
+#[tauri::command]
+async fn account_profile(
+    state: State<'_, Dozor>,
+    platform: String,
+    game_name: String,
+    tag_line: String,
+    revision: u64,
+) -> Result<riot::Profile, riot::Issue> {
+    state
+        .riot
+        .profile(&platform, &game_name, &tag_line, revision)
+        .await
+}
+
 fn valid_external(url: &Url) -> bool {
     if url.scheme() != "https"
         || !url.username().is_empty()
@@ -79,7 +102,7 @@ fn valid_external(url: &Url) -> bool {
     match url.host_str() {
         Some("www.leagueofgraphs.com") => {
             let segments = url.path_segments().map(Iterator::collect::<Vec<_>>);
-            matches!(segments.as_deref(), Some(["ru", "summoner", region, id, "last-30-days"])
+            matches!(segments.as_deref(), Some(["ru", "summoner", region, id] | ["ru", "summoner", region, id, "last-30-days"])
                 if matches!(*region, "ru" | "euw" | "eune" | "na" | "kr" | "jp" | "br" | "lan" | "las" | "oce" | "tr" | "me" | "sg" | "tw" | "vn")
                 && !id.is_empty() && url.query().is_none())
         }
@@ -128,20 +151,25 @@ pub fn run() {
                 .redirect(Policy::none())
                 .timeout(Duration::from_secs(5))
                 .build()?;
+            let (auto_accept, enabled) = watch::channel(false);
+            tauri::async_runtime::spawn(client::auto_accept_matches(local.clone(), enabled));
             app.manage(Dozor {
                 local,
                 riot: riot::Riot::new(remote, &key_path),
                 key_path,
                 current: Mutex::default(),
+                auto_accept,
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             client_snapshot,
+            set_auto_accept,
             key_status,
             save_key,
             check_key,
             player_stats,
+            account_profile,
             open_reference
         ])
         .run(tauri::generate_context!())
@@ -156,8 +184,20 @@ mod tests {
     fn opener_allows_only_expected_https_destinations() {
         for (value, allowed) in [
             (
+                "https://www.leagueofgraphs.com/ru/summoner/ru/Fixture+Player-SAMPLE",
+                true,
+            ),
+            (
                 "https://www.leagueofgraphs.com/ru/summoner/ru/Добрая+Лулу-meow/last-30-days",
                 true,
+            ),
+            (
+                "https://www.leagueofgraphs.com/ru/summoner/ru/Player-Tag?url=https://example.com",
+                false,
+            ),
+            (
+                "https://www.leagueofgraphs.com/ru/summoner/ru/Player-Tag/extra",
+                false,
             ),
             (
                 "https://www.youtube.com/results?search_query=Aatrox+vs+Renekton",

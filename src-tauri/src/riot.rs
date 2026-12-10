@@ -43,6 +43,22 @@ pub struct Stats {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct Profile {
+    solo: Option<Rank>,
+    flex: Option<Rank>,
+    rank_issue: Option<Issue>,
+    history: MatchHistory,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MatchHistory {
+    matches: Vec<Recent>,
+    issue: Option<Issue>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Rank {
     tier: String,
     division: String,
@@ -54,6 +70,10 @@ pub struct Rank {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Recent {
+    id: String,
+    started_at: Option<u64>,
+    duration_seconds: Option<u64>,
+    queue_id: u64,
     win: bool,
     kills: u64,
     deaths: u64,
@@ -62,8 +82,14 @@ pub struct Recent {
     role: String,
     lane_opponent: String,
     items: Vec<u64>,
+    trinket: Option<u64>,
+    cs: Option<u64>,
+    team_kills: Option<u64>,
     patch: String,
 }
+
+const PROFILE_TTL: Duration = Duration::from_secs(15 * 60);
+const MATCH_TTL: Duration = Duration::from_secs(3600);
 
 pub fn route(platform: &str) -> Option<&'static str> {
     match platform {
@@ -260,15 +286,67 @@ impl Riot {
         revision: u64,
     ) -> Result<Stats, Issue> {
         let region = route(platform).ok_or(Issue::UnsupportedRegion)?;
-        let ttl = Duration::from_secs(15 * 60);
+        let puuid = self
+            .player_puuid(region, game_name, tag_line, revision)
+            .await?;
+        let mut stats = Stats::default();
+        match self.ranked_entries(platform, &puuid, revision).await {
+            Ok(data) => stats.rank = rank_for(&data, "RANKED_SOLO_5x5"),
+            Err(issue) if matches!(issue, Issue::NotFound | Issue::Unavailable) => {
+                stats.issue = Some(issue)
+            }
+            Err(issue) => return Err(issue),
+        }
+        let history = self.history(region, &puuid, count, revision).await;
+        stats.matches = history.matches;
+        stats.issue = history.issue.or(stats.issue);
+        Ok(stats)
+    }
+
+    pub async fn profile(
+        &self,
+        platform: &str,
+        game_name: &str,
+        tag_line: &str,
+        revision: u64,
+    ) -> Result<Profile, Issue> {
+        let region = route(platform).ok_or(Issue::UnsupportedRegion)?;
+        let puuid = self
+            .player_puuid(region, game_name, tag_line, revision)
+            .await?;
+        let (solo, flex, rank_issue) = match self.ranked_entries(platform, &puuid, revision).await {
+            Ok(data) => (
+                rank_for(&data, "RANKED_SOLO_5x5"),
+                rank_for(&data, "RANKED_FLEX_SR"),
+                None,
+            ),
+            Err(issue) => (None, None, Some(issue)),
+        };
+        Ok(Profile {
+            solo,
+            flex,
+            rank_issue,
+            history: self.history(region, &puuid, 12, revision).await,
+        })
+    }
+
+    async fn player_puuid(
+        &self,
+        region: &str,
+        game_name: &str,
+        tag_line: &str,
+        revision: u64,
+    ) -> Result<String, Issue> {
         if !valid_part(game_name, 64) || !valid_part(tag_line, 32) {
             return Err(Issue::NotFound);
         }
         // The local client's PUUID is not accepted by the public API.
+        // Account-V1 uses Asia for the platforms served by SEA in Match-V5.
+        let account_region = if region == "sea" { "asia" } else { region };
         let account = self
             .get(
                 url(
-                    region,
+                    account_region,
                     &[
                         "riot",
                         "account",
@@ -280,53 +358,50 @@ impl Riot {
                     ],
                 ),
                 revision,
-                ttl,
+                PROFILE_TTL,
                 false,
             )
             .await?;
-        let puuid = account["puuid"]
+        account["puuid"]
             .as_str()
             .filter(|value| valid_part(value, 128) && value.is_ascii())
-            .ok_or(Issue::NotFound)?;
-        let mut stats = Stats::default();
-        match self
-            .get(
-                url(
-                    platform,
-                    &["lol", "league", "v4", "entries", "by-puuid", puuid],
-                ),
-                revision,
-                ttl,
-                false,
-            )
-            .await
-        {
-            Ok(data) => {
-                stats.rank = data
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|p| p["queueType"] == "RANKED_SOLO_5x5")
-                    .map(|p| Rank {
-                        tier: string(p, "tier"),
-                        division: string(p, "rank"),
-                        lp: number(p, "leaguePoints"),
-                        wins: number(p, "wins"),
-                        losses: number(p, "losses"),
-                    })
-            }
-            Err(issue) if matches!(issue, Issue::NotFound | Issue::Unavailable) => {
-                stats.issue = Some(issue)
-            }
-            Err(issue) => return Err(issue),
-        }
+            .map(str::to_owned)
+            .ok_or(Issue::NotFound)
+    }
+
+    async fn ranked_entries(
+        &self,
+        platform: &str,
+        puuid: &str,
+        revision: u64,
+    ) -> Result<Value, Issue> {
+        self.get(
+            url(
+                platform,
+                &["lol", "league", "v4", "entries", "by-puuid", puuid],
+            ),
+            revision,
+            PROFILE_TTL,
+            false,
+        )
+        .await
+    }
+
+    async fn history(
+        &self,
+        region: &str,
+        puuid: &str,
+        count: usize,
+        revision: u64,
+    ) -> MatchHistory {
+        let mut history = MatchHistory::default();
         let mut ids = url(
             region,
             &["lol", "match", "v5", "matches", "by-puuid", puuid, "ids"],
         );
         ids.query_pairs_mut()
             .append_pair("count", &count.to_string());
-        match self.get(ids, revision, ttl, false).await {
+        match self.get(ids, revision, PROFILE_TTL, false).await {
             Ok(ids) => {
                 for id in ids
                     .as_array()
@@ -339,14 +414,14 @@ impl Riot {
                         .get(
                             url(region, &["lol", "match", "v5", "matches", id]),
                             revision,
-                            Duration::from_secs(3600),
+                            MATCH_TTL,
                             false,
                         )
                         .await;
                     match result {
-                        Ok(data) => stats.matches.extend(recent(&data["info"], puuid)),
+                        Ok(data) => history.matches.extend(recent(&data["info"], puuid, id)),
                         Err(issue) => {
-                            stats.issue = Some(issue);
+                            history.issue = Some(issue);
                             if !matches!(issue, Issue::NotFound | Issue::Unavailable) {
                                 break;
                             }
@@ -354,19 +429,48 @@ impl Riot {
                     }
                 }
             }
-            Err(issue) => stats.issue = Some(issue),
+            Err(issue) => history.issue = Some(issue),
         }
-        Ok(stats)
+        history
     }
+}
+
+fn rank_for(data: &Value, queue: &str) -> Option<Rank> {
+    let entry = data.as_array()?.iter().find(|p| p["queueType"] == queue)?;
+    Some(Rank {
+        tier: string(entry, "tier"),
+        division: string(entry, "rank"),
+        lp: number(entry, "leaguePoints"),
+        wins: number(entry, "wins"),
+        losses: number(entry, "losses"),
+    })
 }
 
 fn number(value: &Value, field: &str) -> u64 {
     value[field].as_u64().unwrap_or_default()
 }
 
-fn recent(info: &Value, puuid: &str) -> Option<Recent> {
+fn match_duration_seconds(info: &Value) -> Option<u64> {
+    let duration = info["gameDuration"].as_u64()?;
+    // Match-V5 used milliseconds before it began returning gameEndTimestamp.
+    let seconds = if info["gameEndTimestamp"].is_number() {
+        duration
+    } else {
+        duration / 1_000
+    };
+    Some(seconds).filter(|&value| value > 0)
+}
+
+fn recent(info: &Value, puuid: &str, id: &str) -> Option<Recent> {
     let players = info["participants"].as_array()?;
     let me = players.iter().find(|p| p["puuid"] == puuid)?;
+    let team_kills = me["teamId"].as_u64().and_then(|team_id| {
+        info["teams"]
+            .as_array()?
+            .iter()
+            .find(|team| team["teamId"] == team_id)?["objectives"]["champion"]["kills"]
+            .as_u64()
+    });
     let role = string(me, "teamPosition");
     let lane_opponent = if role.is_empty() || info["mapId"] != 11 {
         String::new()
@@ -377,6 +481,10 @@ fn recent(info: &Value, puuid: &str) -> Option<Recent> {
             .map_or_else(String::new, |p| string(p, "championName"))
     };
     Some(Recent {
+        id: id.to_owned(),
+        started_at: info["gameStartTimestamp"].as_u64(),
+        duration_seconds: match_duration_seconds(info),
+        queue_id: number(info, "queueId"),
         win: me["win"].as_bool()?,
         kills: number(me, "kills"),
         deaths: number(me, "deaths"),
@@ -388,6 +496,12 @@ fn recent(info: &Value, puuid: &str) -> Option<Recent> {
             .map(|i| number(me, &format!("item{i}")))
             .filter(|&id| id > 0)
             .collect(),
+        trinket: me["item6"].as_u64().filter(|&id| id > 0),
+        cs: me["totalMinionsKilled"]
+            .as_u64()
+            .zip(me["neutralMinionsKilled"].as_u64())
+            .and_then(|(lane, jungle)| lane.checked_add(jungle)),
+        team_kills,
         patch: string(info, "gameVersion")
             .split('.')
             .take(2)
@@ -482,15 +596,45 @@ mod tests {
 
     #[test]
     fn match_history_finds_only_the_opponent_in_the_same_role() {
-        let info = json!({"mapId":11,"gameVersion":"16.23.400.01","participants":[
-            {"puuid":"a","teamId":100,"teamPosition":"TOP","championName":"Aatrox","item0":6610,"win":true},
-            {"puuid":"b","teamId":100,"teamPosition":"TOP","championName":"Garen"},
-            {"puuid":"c","teamId":200,"teamPosition":"TOP","championName":"Renekton"}
-        ]});
-        let record = recent(&info, "a").unwrap();
+        let info = json!({
+            "mapId": 11,
+            "gameVersion": "16.23.400.01",
+            "gameStartTimestamp": 1_800_000_000_000_u64,
+            "gameEndTimestamp": 1_800_001_680_000_u64,
+            "gameDuration": 1680,
+            "queueId": 420,
+            "participants": [
+                {"puuid":"a","teamId":100,"teamPosition":"TOP","championName":"Aatrox","item0":6610,
+                    "item6":3364,"totalMinionsKilled":189,"neutralMinionsKilled":7,"win":true},
+                {"puuid":"b","teamId":100,"teamPosition":"TOP","championName":"Garen"},
+                {"puuid":"c","teamId":200,"teamPosition":"TOP","championName":"Renekton"}
+            ],
+            "teams": [
+                {"teamId":200,"objectives":{"champion":{"kills":20}}},
+                {"teamId":100,"objectives":{"champion":{"kills":30}}}
+            ]
+        });
+        let record = recent(&info, "a", "RU_123").unwrap();
         assert_eq!(record.lane_opponent, "Renekton");
         assert_eq!(record.patch, "16.23");
         assert_eq!(record.items, vec![6610]);
+        assert_eq!(record.trinket, Some(3364));
+        assert_eq!(record.cs, Some(196));
+        assert_eq!(record.team_kills, Some(30));
+        assert_eq!(record.id, "RU_123");
+        assert_eq!(record.started_at, Some(1_800_000_000_000));
+        assert_eq!(record.duration_seconds, Some(1680));
+        assert_eq!(record.queue_id, 420);
+    }
+
+    #[test]
+    fn match_duration_supports_legacy_milliseconds_and_missing_values() {
+        assert_eq!(
+            match_duration_seconds(&json!({"gameDuration": 1_680_500})),
+            Some(1680)
+        );
+        assert_eq!(match_duration_seconds(&json!({"gameDuration": 0})), None);
+        assert_eq!(match_duration_seconds(&Value::Null), None);
     }
 
     #[cfg(windows)]

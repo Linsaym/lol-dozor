@@ -1,0 +1,272 @@
+.account-form,
+.account-actions,
+.account-heading {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.account-form {
+  align-items: end;
+}
+
+.account-form label {
+  display: grid;
+  gap: 5px;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.account-form label:first-child {
+  flex: 1 1 180px;
+}
+
+.account-form input,
+.account-form select {
+  width: 100%;
+  min-width: 0;
+  min-height: 34px;
+  padding: 6px 9px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: #1b201c;
+  color: var(--text);
+}
+
+.account-heading {
+  align-items: center;
+  justify-content: space-between;
+}
+
+.account-heading p {
+  overflow-wrap: anywhere;
+}
+
+.account-heading strong {
+  color: var(--text);
+}
+
+.account-actions {
+  align-items: center;
+}
+
+.account-section {
+  display: grid;
+  gap: 10px;
+  margin-block: 20px;
+}
+
+.account-ranks {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 270px), 1fr));
+  gap: 10px;
+}
+
+.account-rank {
+  --rank-accent: var(--copper-light);
+  display: flex;
+  align-items: center;
+  gap: 15px;
+  padding: 15px;
+}
+
+.account-rank[data-tier] {
+  background: linear-gradient(
+    105deg,
+    color-mix(in srgb, var(--rank-accent) 11%, var(--surface)),
+    var(--surface) 72%
+  );
+}
+
+.account-rank[data-tier="IRON"],
+.account-rank[data-tier="SILVER"] {
+  --rank-accent: #bbc6d0;
+}
+
+.account-rank[data-tier="GOLD"],
+.account-rank[data-tier="CHALLENGER"] {
+  --rank-accent: #f0c77e;
+}
+
+.account-rank[data-tier="PLATINUM"],
+.account-rank[data-tier="EMERALD"] {
+  --rank-accent: #79dbc6;
+}
+
+.account-rank[data-tier="DIAMOND"],
+.account-rank[data-tier="MASTER"] {
+  --rank-accent: #b6adff;
+}
+
+.account-rank[data-tier="GRANDMASTER"] {
+  --rank-accent: #f09386;
+}
+
+.account-emblem {
+  flex: 0 0 auto;
+  width: clamp(58px, 8vw, 88px);
+  background: radial-gradient(
+    closest-side,
+    color-mix(in srgb, var(--rank-accent) 20%, transparent),
+    transparent
+  );
+}
+
+.account-emblem img {
+  width: 100%;
+  height: auto;
+  aspect-ratio: 1;
+  object-fit: contain;
+  filter: drop-shadow(0 3px 4px #0008);
+}
+
+.account-rank h3 {
+  margin-bottom: 7px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.account-tier {
+  margin-bottom: 5px;
+  font-size: 23px;
+  font-weight: 700;
+}
+
+.account-tier span {
+  margin-left: 9px;
+  color: var(--rank-accent);
+  white-space: nowrap;
+  font-size: 14px;
+}
+
+.account-rank .muted,
+.account-summary {
+  font-size: 13px;
+}
+
+.account-summary {
+  padding: 11px 15px;
+}
+
+.account-winrate {
+  color: var(--rank-accent);
+}
+
+.account-history {
+  container-type: inline-size;
+}
+
+.account-history ol {
+  display: grid;
+  gap: 3px;
+  margin: 0;
+  padding: 0 0 4px;
+  list-style: none;
+}
+
+.account-match {
+  display: grid;
+  grid-template-columns:
+    minmax(142px, 1.3fr) minmax(83px, 0.7fr) minmax(73px, 0.6fr)
+    minmax(87px, 0.72fr) minmax(179px, 1.35fr) minmax(106px, 0.85fr);
+  align-items: center;
+  gap: 8px;
+  padding: 9px 13px;
+  border-inline-start: 3px solid var(--match-accent);
+  background: color-mix(in srgb, var(--match-accent) 10%, var(--surface));
+  font-size: 13px;
+}
+
+.account-match-win {
+  --match-accent: #87dcad;
+}
+
+.account-match-loss {
+  --match-accent: #f5a194;
+}
+
+.account-result {
+  color: var(--match-accent);
+}
+
+.compact .account-match {
+  padding-block: 5px;
+}
+
+.account-champion {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.account-champion img {
+  width: 36px;
+  height: 36px;
+  border-radius: 6px;
+  flex: none;
+}
+
+.account-champion small,
+.account-match-stat small,
+.account-match-time time {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+}
+
+.account-match-time {
+  text-align: right;
+}
+
+.account-items {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+
+.account-items img {
+  width: 23px;
+  height: 23px;
+  border-radius: 4px;
+  background: var(--surface);
+}
+
+.account-loss {
+  color: var(--red);
+}
+
+@container (max-width: 745px) {
+  .account-match {
+    grid-template-columns:
+      minmax(0, 1.4fr) minmax(0, 0.8fr) minmax(0, 0.7fr)
+      minmax(0, 1fr);
+  }
+
+  .account-items {
+    grid-column: span 3;
+  }
+}
+
+@container (max-width: 455px) {
+  .account-match {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .account-items,
+  .account-match-time {
+    grid-column: 1 / -1;
+  }
+
+  .account-match-time {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 8px;
+    text-align: left;
+  }
+
+  .account-items:empty {
+    display: none;
+  }
+}

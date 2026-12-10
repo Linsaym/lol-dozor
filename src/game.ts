@@ -76,6 +76,32 @@ export interface Stats {
   issue?: Issue | null;
 }
 
+export interface AccountIdentity {
+  platform: string;
+  gameName: string;
+  tagLine: string;
+}
+
+export interface AccountMatch extends Recent {
+  id: string;
+  startedAt: number | null;
+  durationSeconds: number | null;
+  queueId: number;
+  trinket: number | null;
+  cs: number | null;
+  teamKills: number | null;
+}
+
+export interface AccountProfile {
+  solo: Rank | null;
+  flex: Rank | null;
+  rankIssue: Issue | null;
+  history: {
+    matches: AccountMatch[];
+    issue: Issue | null;
+  };
+}
+
 export interface KeyStatus {
   configured: boolean;
   revision: number;
@@ -104,11 +130,17 @@ export function errorText(error: unknown) {
 
 export const desktop = isTauri();
 export const getSnapshot = () => invoke<Snapshot>("client_snapshot");
+export const setAutoAccept = (enabled: boolean) =>
+  invoke<void>("set_auto_accept", { enabled });
 export const getKeyStatus = () => invoke<KeyStatus>("key_status");
 export const saveKey = (key: string) => invoke<KeyStatus>("save_key", { key });
 export const checkKey = () => invoke<KeyStatus>("check_key");
 export const getStats = (gameId: string, slot: string, revision: number) =>
   invoke<Stats>("player_stats", { gameId, slot, revision });
+export const getAccountProfile = (
+  identity: AccountIdentity,
+  revision: number,
+) => invoke<AccountProfile>("account_profile", { ...identity, revision });
 
 const graphRegions: Record<string, string> = {
   ru: "ru",
@@ -130,16 +162,25 @@ const graphRegions: Record<string, string> = {
   vn2: "vn",
 };
 
+export const accountPlatforms = Object.entries(graphRegions)
+  .filter(([platform]) => platform !== "ph2" && platform !== "th2")
+  .map(([platform, region]) => ({
+    platform,
+    label: platform === "sg2" ? "SEA" : region.toUpperCase(),
+  }));
+
 export function profileUrl(
   platform: string,
   gameName: string,
   tagLine: string,
+  period: "last-30-days" | "overview" = "last-30-days",
 ) {
   const region = graphRegions[platform];
   if (!region || !gameName.trim() || !tagLine.trim()) return null;
   const segment = (value: string) =>
     encodeURIComponent(value.trim()).replace(/%20/g, "+").replace(/-/g, "%2D");
-  return `https://www.leagueofgraphs.com/ru/summoner/${region}/${segment(gameName)}-${segment(tagLine)}/last-30-days`;
+  const path = `https://www.leagueofgraphs.com/ru/summoner/${region}/${segment(gameName)}-${segment(tagLine)}`;
+  return period === "overview" ? path : `${path}/${period}`;
 }
 
 export function youtubeUrl(ours: string, opponent: string) {

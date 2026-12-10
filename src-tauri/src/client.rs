@@ -1,7 +1,12 @@
-use reqwest::{Client, Url};
+use reqwest::{Client, Method, RequestBuilder, Url};
 use serde::Serialize;
 use serde_json::Value;
-use std::{collections::BTreeSet, env, fs, path::PathBuf};
+use std::{collections::BTreeSet, env, fs, path::PathBuf, time::Duration};
+use tokio::sync::watch;
+
+const GAMEFLOW_PHASE: &str = "/lol-gameflow/v1/gameflow-phase";
+const READY_CHECK: &str = "/lol-matchmaking/v1/ready-check";
+const READY_CHECK_ACCEPT: &str = "/lol-matchmaking/v1/ready-check/accept";
 
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -109,10 +114,14 @@ fn lockfiles() -> Vec<Lockfile> {
         .collect()
 }
 
-async fn lcu(client: &Client, lock: &Lockfile, path: &str) -> Option<Value> {
+fn lcu_request(client: &Client, lock: &Lockfile, method: Method, path: &str) -> RequestBuilder {
     client
-        .get(format!("https://127.0.0.1:{}{path}", lock.port))
+        .request(method, format!("https://127.0.0.1:{}{path}", lock.port))
         .basic_auth("riot", Some(&lock.password))
+}
+
+async fn lcu(client: &Client, lock: &Lockfile, path: &str) -> Option<Value> {
+    lcu_request(client, lock, Method::GET, path)
         .send()
         .await
         .ok()?
@@ -121,6 +130,36 @@ async fn lcu(client: &Client, lock: &Lockfile, path: &str) -> Option<Value> {
         .json()
         .await
         .ok()
+}
+
+async fn current_lcu(client: &Client) -> Option<(Lockfile, Value)> {
+    for lock in lockfiles() {
+        if let Some(phase) = lcu(client, &lock, GAMEFLOW_PHASE).await {
+            return Some((lock, phase));
+        }
+    }
+    None
+}
+
+fn ready_check_pending(check: &Value) -> bool {
+    check["state"] == "InProgress" && check["playerResponse"] == "None"
+}
+
+pub async fn auto_accept_matches(client: Client, mut enabled: watch::Receiver<bool>) {
+    while enabled.wait_for(|enabled| *enabled).await.is_ok() {
+        if let Some((lock, phase)) = current_lcu(&client).await
+            && phase == "ReadyCheck"
+            && let Some(check) = lcu(&client, &lock, READY_CHECK).await
+            && ready_check_pending(&check)
+            && *enabled.borrow()
+        {
+            // Read the ready check again on the next poll, including after a failed POST.
+            let _ = lcu_request(&client, &lock, Method::POST, READY_CHECK_ACCEPT)
+                .send()
+                .await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 pub fn string(value: &Value, key: &str) -> String {
@@ -349,10 +388,7 @@ pub async fn snapshot(client: &Client, previous: &Snapshot) -> Snapshot {
     };
     let mut session = Value::Null;
     let mut me = Value::Null;
-    for lock in lockfiles() {
-        let Some(phase) = lcu(client, &lock, "/lol-gameflow/v1/gameflow-phase").await else {
-            continue;
-        };
+    if let Some((lock, phase)) = current_lcu(client).await {
         state.connected = true;
         state.phase = phase.as_str().unwrap_or("None").to_owned();
         me = lcu(client, &lock, "/lol-summoner/v1/current-summoner")
@@ -381,7 +417,6 @@ pub async fn snapshot(client: &Client, previous: &Snapshot) -> Snapshot {
                 .await
                 .unwrap_or_default();
         }
-        break;
     }
     if !state.connected
         || matches!(
@@ -461,6 +496,21 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn auto_accept_requires_an_active_unanswered_ready_check() {
+        for (state, response, pending) in [
+            ("InProgress", Some("None"), true),
+            ("InProgress", Some("Accepted"), false),
+            ("InProgress", Some("Declined"), false),
+            ("InProgress", None, false),
+            ("PartyNotReady", Some("None"), false),
+            ("Invalid", Some("None"), false),
+        ] {
+            let check = json!({"state": state, "playerResponse": response});
+            assert_eq!(ready_check_pending(&check), pending, "{check}");
+        }
+        assert!(!ready_check_pending(&Value::Null));
+    }
     #[test]
     fn lockfile_requires_loopback_port_credentials_and_https() {
         assert_eq!(
