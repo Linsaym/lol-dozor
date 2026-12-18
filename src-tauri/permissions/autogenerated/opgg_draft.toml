@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-opgg-draft"
+description = "Enables the opgg_draft command without any pre-configured scope."
+commands.allow = ["opgg_draft"]
+
+[[permission]]
+identifier = "deny-opgg-draft"
+description = "Denies the opgg_draft command without any pre-configured scope."
+commands.deny = ["opgg_draft"]

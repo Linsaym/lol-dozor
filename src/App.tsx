@@ -4,18 +4,18 @@ import {
   ArrowRight,
   AudioLines,
   Check,
+  ChevronDown,
   ChevronRight,
   CircleAlert,
   ExternalLink,
   FlaskConical,
+  FolderOpen,
   Gamepad2,
-  Gauge,
   KeyRound,
-  Layers3,
   LayoutDashboard,
+  ChartNoAxesColumn,
   ListOrdered,
   LockKeyhole,
-  PanelTop,
   Radio,
   ScanLine,
   Settings2,
@@ -25,11 +25,22 @@ import {
   UserRound,
 } from "lucide-react";
 import Account, { AccountSettings, savedAccount } from "./Account";
-import Analytics, { type LinkHandler } from "./Analytics";
+import Analytics, {
+  MatchReport,
+  Portrait,
+  type LinkHandler,
+} from "./Analytics";
 import brandMask from "./assets/brand-mask.png";
-import { demoCatalog, gameImage, useCatalog } from "./catalog";
-import { demoDraft, demoMatch, demoStats } from "./demo";
-import Draft, { type DraftSelection } from "./Draft";
+import {
+  demoCatalog,
+  gameImage,
+  hasBundledPortrait,
+  useCatalog,
+  type Catalog,
+} from "./catalog";
+import { demoMatch, demoStats } from "./demo";
+import { ChampionPicker } from "./Draft";
+import MetaPage from "./MetaPage";
 import {
   checkKey,
   desktop,
@@ -37,30 +48,29 @@ import {
   getKeyStatus,
   issueText,
   openReference,
+  porofessorUrl,
+  sameAccount,
   saveKey,
-  setAutoAccept,
+  setPreparation,
+  showPreparationLog,
   type AccountIdentity,
   type KeyStatus,
+  type Position,
+  type PreparationSettings,
 } from "./game";
 import { useLeagueClient, useMatchStats } from "./live";
 import WindowBar from "./WindowBar";
 import "./App.css";
 
-type Page = "overview" | "draft" | "analytics" | "account" | "settings";
+type Page = "overview" | "analytics" | "account" | "settings" | "meta";
 
 const routes = [
   { page: "overview", label: "Обзор", icon: LayoutDashboard },
-  { page: "draft", label: "Драфт", icon: Layers3 },
-  { page: "analytics", label: "Аналитика", icon: Swords },
+  { page: "analytics", label: "Текущий матч", icon: Swords },
+  { page: "meta", label: "Мета", icon: ChartNoAxesColumn },
   { page: "account", label: "Аккаунт", icon: UserRound },
   { page: "settings", label: "Настройки", icon: Settings2 },
 ] as const;
-
-const emptyDraft: DraftSelection = { opponent: null, ally: null };
-const demoDraftSelection: DraftSelection = {
-  opponent: demoDraft.enemies[0],
-  ally: demoDraft.allies[0].champion,
-};
 
 const phases: Record<string, string> = {
   Disconnected: "Клиент не подключён",
@@ -82,6 +92,76 @@ function preference(key: string, fallback: boolean) {
   return value === null ? fallback : value === "true";
 }
 
+const priorityGroups = [
+  {
+    key: "picks",
+    toggle: "autoPick",
+    title: "Автовыбор чемпиона",
+    labels: ["Основной чемпион", "Запасной чемпион", "Запасной чемпион 2"],
+  },
+  {
+    key: "bans",
+    toggle: "autoBan",
+    title: "Автобан чемпиона",
+    labels: ["Основной бан", "Запасной бан", "Запасной бан 2"],
+  },
+] as const;
+const draftPrioritiesKey = "dozor.draftPriorities";
+const emptyPriorities = [null, null, null] as const;
+const disabledPreparation: PreparationSettings = {
+  autoAccept: false,
+  picks: emptyPriorities,
+  bans: emptyPriorities,
+};
+
+type PreparationPreferences = PreparationSettings & {
+  autoPick: boolean;
+  autoBan: boolean;
+};
+
+function savedPreparation(): PreparationPreferences {
+  const defaults = {
+    ...disabledPreparation,
+    autoAccept: preference("autoAccept", false),
+    autoPick: preference("autoPick", false),
+    autoBan: preference("autoBan", false),
+  };
+  try {
+    const saved = JSON.parse(
+      localStorage.getItem(draftPrioritiesKey) ?? "null",
+    ) as {
+      picks?: unknown;
+      bans?: unknown;
+    } | null;
+    const readPriorities = (value: unknown) =>
+      Array.isArray(value)
+        ? emptyPriorities.map((_, slot) => {
+            const id: unknown = value[slot];
+            return typeof id === "number" && Number.isSafeInteger(id) && id > 0
+              ? id
+              : null;
+          })
+        : emptyPriorities;
+    const picks = readPriorities(saved?.picks);
+    const bans = readPriorities(saved?.bans);
+    return {
+      ...defaults,
+      autoPick: preference(
+        "autoPick",
+        picks.some((id) => id !== null),
+      ),
+      autoBan: preference(
+        "autoBan",
+        bans.some((id) => id !== null),
+      ),
+      picks,
+      bans,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
 function Brand() {
   return (
     <div className="brand">
@@ -100,14 +180,37 @@ function Brand() {
 }
 
 function PreparationControls({
-  autoAccept,
+  catalog,
+  settings,
   demo,
-  onAutoAccept,
+  onChange,
 }: {
-  autoAccept: boolean;
+  catalog: Catalog;
+  settings: PreparationPreferences;
   demo: boolean;
-  onAutoAccept: (enabled: boolean) => void;
+  onChange: (settings: PreparationPreferences) => void;
 }) {
+  const unavailable = !desktop || demo;
+  const [picker, setPicker] = useState<{
+    group: "picks" | "bans";
+    slot: number;
+    label: string;
+  } | null>(null);
+  const selected = picker ? settings[picker.group][picker.slot] : null;
+  const selectedChampion = catalog.champions.find(
+    ({ key }) => key === selected,
+  );
+  function choose(id: number | null) {
+    if (!picker) return;
+    const { group, slot } = picker;
+    onChange({
+      ...settings,
+      [group]: settings[group].map((value, index) =>
+        index === slot ? id : value,
+      ),
+    });
+    setPicker(null);
+  }
   return (
     <section className="preparation">
       <div className="section-heading">
@@ -136,35 +239,100 @@ function PreparationControls({
               type="checkbox"
               aria-label="Автопринятие матча"
               aria-describedby="auto-accept-description"
-              checked={autoAccept}
-              disabled={!desktop || demo}
-              onChange={(event) => onAutoAccept(event.currentTarget.checked)}
+              checked={settings.autoAccept}
+              disabled={unavailable}
+              onChange={(event) =>
+                onChange({
+                  ...settings,
+                  autoAccept: event.currentTarget.checked,
+                })
+              }
             />
             <span />
           </span>
         </label>
-        <fieldset className="priorities" disabled>
-          <legend className="sr-only">Запланированные функции</legend>
-          {[
-            ["Чемпионы", "Основной чемпион", "Запасной чемпион"],
-            ["Баны", "Основной бан", "Запасной бан"],
-          ].map(([title, first, second]) => (
-            <div key={title}>
-              <h3>{title}</h3>
+        <fieldset
+          className="priorities"
+          disabled={unavailable}
+          aria-describedby={
+            unavailable ? "auto-accept-description" : "priority-description"
+          }
+        >
+          <legend className="sr-only">Приоритеты драфта</legend>
+          {priorityGroups.map(({ key, toggle, title, labels }) => (
+            <div className={`priority-group ${key}`} key={key}>
+              <h3>
+                <label className="priority-toggle">
+                  {title}
+                  <span className="toggle">
+                    <input
+                      type="checkbox"
+                      checked={settings[toggle]}
+                      onChange={(event) =>
+                        onChange({
+                          ...settings,
+                          [toggle]: event.currentTarget.checked,
+                        })
+                      }
+                    />
+                    <span />
+                  </span>
+                </label>
+              </h3>
               <div className="priority-fields">
-                {[first, second, `${second} 2`].map((label) => (
-                  <label key={label}>
-                    <span>{label}</span>
-                    <select aria-label={label}>
-                      <option>Не выбрано</option>
-                    </select>
-                  </label>
-                ))}
+                {labels.map((label, slot) => {
+                  const id = settings[key][slot];
+                  const champion = catalog.champions.find(
+                    ({ key }) => key === id,
+                  );
+                  const name =
+                    champion?.name ??
+                    (id == null ? "Не выбрано" : `Чемпион #${id}`);
+                  return (
+                    <button
+                      className="priority-slot"
+                      key={label}
+                      type="button"
+                      aria-haspopup="dialog"
+                      aria-label={`${label}: ${name}`}
+                      onClick={() => setPicker({ group: key, slot, label })}
+                    >
+                      <Portrait
+                        champion={champion}
+                        catalog={catalog}
+                        demo={
+                          champion != null && hasBundledPortrait(champion.id)
+                        }
+                      />
+                      <span className="priority-slot-copy">
+                        <small>{label}</small>
+                        <strong>{name}</strong>
+                      </span>
+                      <ChevronDown size={16} aria-hidden="true" />
+                    </button>
+                  );
+                })}
               </div>
             </div>
           ))}
+          {!unavailable && (
+            <p id="priority-description" className="priority-description">
+              Dozor подтверждает первый доступный вариант в ваш ход.
+            </p>
+          )}
         </fieldset>
       </div>
+      {picker && !unavailable && (
+        <ChampionPicker
+          title={picker.label}
+          catalog={catalog}
+          selected={new Set(selectedChampion ? [selectedChampion.id] : [])}
+          multiple={false}
+          onPick={(champion) => choose(champion.key)}
+          onClose={() => setPicker(null)}
+          onClear={selected != null ? () => choose(null) : undefined}
+        />
+      )}
     </section>
   );
 }
@@ -175,24 +343,24 @@ function Overview({
   account,
   error,
   demo,
-  autoAccept,
+  catalog,
+  preparation,
   hasMatch,
-  onDraft,
+  hasResult,
   onAnalytics,
-  onDemo,
-  onAutoAccept,
+  onPreparation,
 }: {
   phase: string;
   connected: boolean;
   account: string;
   error: boolean;
   demo: boolean;
-  autoAccept: boolean;
+  catalog: Catalog;
+  preparation: PreparationPreferences;
   hasMatch: boolean;
-  onDraft?: () => void;
+  hasResult: boolean;
   onAnalytics: () => void;
-  onDemo: () => void;
-  onAutoAccept: (enabled: boolean) => void;
+  onPreparation: (settings: PreparationPreferences) => void;
 }) {
   return (
     <>
@@ -206,7 +374,7 @@ function Overview({
             <Radio size={15} /> LEAGUE OF LEGENDS
           </div>
           <h1>LoL Dozor</h1>
-          <p>Составы команд и матчапы на втором экране</p>
+          <p>Статистика обеих команд на втором экране</p>
         </div>
       </header>
       <section className="overview-status">
@@ -244,51 +412,72 @@ function Overview({
               type="button"
               onClick={onAnalytics}
             >
-              К аналитике <ArrowRight size={17} />
+              К текущему матчу <ArrowRight size={17} />
             </button>
-          ) : onDraft ? (
-            <button className="button primary" type="button" onClick={onDraft}>
-              К драфту <ArrowRight size={17} />
+          ) : hasResult ? (
+            <button
+              type="button"
+              className="button secondary"
+              onClick={onAnalytics}
+            >
+              К итогам матча <ArrowRight size={17} />
             </button>
-          ) : (
-            <button className="button secondary" type="button" onClick={onDemo}>
-              <FlaskConical size={17} />{" "}
-              {demo ? "Открыть демо-матч" : "Попробовать демо"}
-            </button>
-          )}
+          ) : null}
         </div>
       </section>
       <PreparationControls
-        autoAccept={autoAccept}
+        catalog={catalog}
+        settings={preparation}
         demo={demo}
-        onAutoAccept={onAutoAccept}
+        onChange={onPreparation}
       />
     </>
   );
 }
 
 function Preferences({
+  opggRanks,
+  onOpggRanks,
   identity,
+  detectedAccount,
   defaultPlatform,
   onSaveAccount,
   keyStatus,
-  compact,
-  onCompact,
+  diagnostics,
+  onDiagnostics,
+  demo,
   updateKey,
   onLink,
 }: {
+  opggRanks: boolean;
+  onOpggRanks: (enabled: boolean) => void;
   identity: AccountIdentity | null;
+  detectedAccount: AccountIdentity | null;
   defaultPlatform: string;
   onSaveAccount: (identity: AccountIdentity | null) => void;
   keyStatus: KeyStatus;
-  compact: boolean;
-  onCompact: () => void;
+  diagnostics: boolean;
+  onDiagnostics: (enabled: boolean) => void;
+  demo: boolean;
   updateKey: (next: KeyStatus) => void;
   onLink: LinkHandler;
 }) {
   const [key, setKey] = useState("");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ error: boolean; text: string }>();
+  const [logNotice, setLogNotice] = useState("");
+  async function showLog() {
+    setLogNotice("");
+    try {
+      await showPreparationLog();
+    } catch (error) {
+      setLogNotice(
+        error === "notFound"
+          ? "Журнал появится после включения диагностики в режиме клиента League."
+          : "Не удалось показать файл журнала.",
+      );
+    }
+  }
   async function handleKey(event?: FormEvent<HTMLFormElement>) {
     event?.preventDefault();
     setBusy(true);
@@ -320,6 +509,7 @@ function Preferences({
       </header>
       <AccountSettings
         identity={identity}
+        detectedAccount={detectedAccount}
         defaultPlatform={defaultPlatform}
         onSave={onSaveAccount}
       />
@@ -417,29 +607,77 @@ function Preferences({
           )}
         </div>
       </section>
+      <section className="panel preferences" aria-label="OP.GG">
+        <label className="display-option">
+          <span>
+            <strong>Ранги через OP.GG</strong>
+            <small>
+              Если ключ Riot API отсутствует или недействителен, Dozor отправит
+              в OP.GG регион и видимые Riot ID участников матча для загрузки
+              рангов и винрейтов. В демонстрации запросы отключены.
+            </small>
+          </span>
+          <span className="toggle">
+            <input
+              type="checkbox"
+              aria-label="Ранги через OP.GG"
+              checked={opggRanks}
+              disabled={!desktop}
+              onChange={(event) => onOpggRanks(event.currentTarget.checked)}
+            />
+            <span />
+          </span>
+        </label>
+      </section>
       <section
-        className="panel preferences display-pref"
-        aria-labelledby="display-settings"
+        className="panel preferences"
+        aria-labelledby="diagnostics-settings"
       >
         <div className="settings-heading">
           <span className="feature-icon">
-            <PanelTop size={21} />
+            <ScanLine size={21} />
           </span>
           <div>
-            <h2 id="display-settings">Отображение</h2>
-            <p>Настройка плотности интерфейса для второго монитора</p>
+            <h2 id="diagnostics-settings">Диагностика подготовки к игре</h2>
+            <p>Локальный журнал автовыбора, автобана и автопринятия</p>
           </div>
         </div>
         <label className="display-option">
           <span>
-            <strong>Компактный режим</strong>
-            <small>Уменьшает строки команд и интервалы между блоками.</small>
+            <strong>Записывать журнал</strong>
+            <small id="diagnostics-description">
+              {!desktop
+                ? "Доступно в приложении Windows"
+                : demo
+                  ? "Запись приостановлена в режиме демонстрации"
+                  : "Записывает ход подготовки к игре и статусы запросов к клиенту League"}
+            </small>
           </span>
           <span className="toggle">
-            <input type="checkbox" checked={compact} onChange={onCompact} />
+            <input
+              type="checkbox"
+              aria-label="Записывать журнал"
+              aria-describedby="diagnostics-description"
+              checked={diagnostics}
+              disabled={!desktop}
+              onChange={(event) => onDiagnostics(event.currentTarget.checked)}
+            />
             <span />
           </span>
         </label>
+        <button
+          className="button secondary diagnostics-log"
+          type="button"
+          disabled={!desktop}
+          onClick={() => void showLog()}
+        >
+          <FolderOpen size={16} aria-hidden="true" /> Показать файл журнала
+        </button>
+        {logNotice && (
+          <p className="feedback" role="status">
+            {logNotice}
+          </p>
+        )}
       </section>
     </>
   );
@@ -450,98 +688,98 @@ export default function App() {
   const [demoSetting, setDemoSetting] = useState(() =>
     preference("demo", !desktop),
   );
-  const [compact, setCompact] = useState(() => preference("compact", false));
-  const [autoAccept, setAutoAcceptSetting] = useState(() =>
-    preference("autoAccept", false),
+  const [diagnostics, setDiagnostics] = useState(() =>
+    preference("preparationDiagnostics", false),
   );
-  const [autoAcceptError, setAutoAcceptError] = useState(false);
+  const [preparation, setPreparationSetting] = useState(savedPreparation);
+  const [preparationError, setPreparationError] = useState(false);
   const [navigation, setNavigation] = useState<{
     page: Page;
     stage: string;
+    matchId?: string;
   }>();
-  const [draftSelections, setDraftSelections] = useState<
-    Partial<
-      Record<
-        "demo" | "planner" | "live",
-        { context: string; selection: DraftSelection }
-      >
-    >
-  >({});
   const [key, setKey] = useState<KeyStatus>({ configured: false, revision: 0 });
-  const [refresh, setRefresh] = useState(0);
+  const [keyReady, setKeyReady] = useState(false);
+  const [opggRanks, setOpggRanks] = useState(() =>
+    preference("opggRanks", false),
+  );
+  function updateOpggRanks(enabled: boolean) {
+    localStorage.setItem("dozor.opggRanks", String(enabled));
+    setOpggRanks(enabled);
+  }
   const [linkError, setLinkError] = useState(false);
   const { snapshot, error } = useLeagueClient();
   const { catalog, state: catalogState } = useCatalog();
   const demo = demoSetting;
+  const detectedAccount = error ? null : (snapshot?.accountIdentity ?? null);
+  const account = identity ?? (demo ? null : detectedAccount);
   const game = demo ? demoMatch : snapshot?.game;
   const gameId = game?.id ?? "";
-  const draftActive = !demo && snapshot?.phase === "ChampSelect";
-  const draftContext = demo
-    ? "demo"
-    : snapshot?.draftContext != null
-      ? `draft:${snapshot.draftContext}`
-      : draftActive
-        ? "draft:pending"
-        : "planner";
-  const draftMode = demo
-    ? "demo"
-    : draftContext === "planner"
-      ? "planner"
-      : "live";
-  const savedDraft = draftSelections[draftMode];
-  const currentDraft =
-    savedDraft?.context === draftContext ? savedDraft.selection : undefined;
-  const draftOpponent =
-    game && draftContext !== "planner" ? currentDraft?.opponent : undefined;
   const matchLoading = !demo && snapshot?.phase === "GameStart";
+  const ending =
+    !demo &&
+    ["WaitingForStats", "PreEndOfGame", "EndOfGame"].includes(
+      snapshot?.phase ?? "",
+    );
+  const postGame = demo ? null : (snapshot?.postGame ?? null);
+  const [metaRole, setMetaRole] = useState<Position>("MIDDLE");
   const stage = game
     ? `match:${gameId}`
-    : draftActive
-      ? draftContext
-      : matchLoading
-        ? "match:loading"
+    : matchLoading
+      ? "match:loading"
+      : ending
+        ? "postgame"
         : "idle";
   const page =
     navigation?.page === "settings" ||
     navigation?.page === "account" ||
     navigation?.stage === stage
       ? navigation.page
-      : game || matchLoading
+      : game || matchLoading || ending
         ? "analytics"
-        : draftActive
-          ? "draft"
-          : "overview";
+        : "overview";
   useEffect(() => {
     if (page !== "settings") window.scrollTo(0, 0);
   }, [page, stage]);
   const live = useMatchStats(
-    !demo ? gameId : "",
-    !demo ? (game?.players ?? []) : [],
+    demo ? null : game,
+    snapshot?.platform ?? "",
     key,
-    refresh,
+    keyReady && opggRanks,
   );
   useEffect(() => {
     if (desktop)
       void getKeyStatus()
-        .then(setKey)
+        .then((status) => {
+          setKey(status);
+          setKeyReady(true);
+        })
         .catch(() => undefined);
   }, []);
-  const autoAcceptEnabled = autoAccept && !demo;
   useEffect(() => {
     if (!desktop) return;
+    const { autoAccept, autoPick, autoBan, picks, bans } = preparation;
+    const activePreparation = demo
+      ? disabledPreparation
+      : {
+          autoAccept,
+          picks: autoPick ? picks : emptyPriorities,
+          bans: autoBan ? bans : emptyPriorities,
+          ...(diagnostics ? { diagnostics: true } : {}),
+        };
     let disposed = false;
-    void setAutoAccept(autoAcceptEnabled).then(
+    void setPreparation(activePreparation).then(
       () => {
-        if (!disposed) setAutoAcceptError(false);
+        if (!disposed) setPreparationError(false);
       },
       () => {
-        if (!disposed) setAutoAcceptError(true);
+        if (!disposed) setPreparationError(true);
       },
     );
     return () => {
       disposed = true;
     };
-  }, [autoAcceptEnabled]);
+  }, [demo, preparation, diagnostics]);
   const visibleCatalog = demo ? demoCatalog : catalog;
   const phase = error
     ? "Ошибка связи"
@@ -551,9 +789,6 @@ export default function App() {
         ? "Подключение к клиенту…"
         : "Клиент не подключён";
   const status = demo ? "Демо-матч" : phase;
-  const statsIssue = Object.values(live.stats).find(
-    (value) => value.issue && value.issue !== "notFound",
-  )?.issue;
   const jump = (next: Page) => {
     setNavigation({ page: next, stage });
     window.scrollTo(0, 0);
@@ -564,13 +799,13 @@ export default function App() {
     setNavigation(undefined);
     window.scrollTo(0, 0);
   };
-  const toggleCompact = () => {
-    setCompact(!compact);
-    localStorage.setItem("dozor.compact", String(!compact));
-  };
-  const updateAutoAccept = (enabled: boolean) => {
-    localStorage.setItem("dozor.autoAccept", String(enabled));
-    setAutoAcceptSetting(enabled);
+  const updatePreparation = (settings: PreparationPreferences) => {
+    const { autoAccept, autoPick, autoBan, picks, bans } = settings;
+    localStorage.setItem("dozor.autoAccept", String(autoAccept));
+    localStorage.setItem("dozor.autoPick", String(autoPick));
+    localStorage.setItem("dozor.autoBan", String(autoBan));
+    localStorage.setItem(draftPrioritiesKey, JSON.stringify({ picks, bans }));
+    setPreparationSetting(settings);
   };
   const handleLink: LinkHandler = (event) => {
     if (!desktop) return;
@@ -580,10 +815,21 @@ export default function App() {
       setLinkError(true),
     );
   };
-  return (
-    <div
-      className={`shell${desktop ? " desktop" : ""}${compact ? " compact" : ""}`}
+  const matchAccount = detectedAccount ?? identity;
+  const porofessor = !demo && matchAccount ? porofessorUrl(matchAccount) : null;
+  const matchReference = porofessor && (
+    <a
+      className="button secondary"
+      href={porofessor}
+      target="_blank"
+      rel="noreferrer"
+      onClick={handleLink}
     >
+      Открыть в Porofessor <ExternalLink size={14} aria-hidden="true" />
+    </a>
+  );
+  return (
+    <div className={desktop ? "shell desktop" : "shell"}>
       {desktop && <WindowBar />}
       <aside className="sidebar">
         <Brand />
@@ -655,33 +901,23 @@ export default function App() {
             <span>League of Legends</span>
             <ChevronRight size={13} />
             <strong>
-              {routes.find((route) => route.page === page)?.label}
+              {navigation?.matchId
+                ? "Статистика матча"
+                : routes.find((route) => route.page === page)?.label}
             </strong>
           </div>
-          <div className="top-actions">
-            <span
-              className={`live-badge ${demo ? "is-demo" : snapshot?.connected || game ? "is-live" : ""}`}
-            >
-              <span className="status-dot" />
-              {status}
-            </span>
-            <button
-              className="icon-button"
-              type="button"
-              aria-pressed={compact}
-              aria-label="Компактный режим"
-              title="Компактный режим"
-              onClick={toggleCompact}
-            >
-              <Gauge size={18} />
-            </button>
-          </div>
+          <span
+            className={`live-badge ${demo ? "is-demo" : snapshot?.connected || game ? "is-live" : ""}`}
+          >
+            <span className="status-dot" />
+            {status}
+          </span>
         </header>
         <main>
-          {autoAcceptError && (
+          {preparationError && (
             <div role="alert" className="notice">
-              <CircleAlert size={17} /> Не удалось применить настройку
-              автопринятия матча.
+              <CircleAlert size={17} /> Не удалось применить настройки
+              подготовки к игре.
             </div>
           )}
           {linkError && (
@@ -698,18 +934,41 @@ export default function App() {
           )}
           {page === "settings" ? (
             <Preferences
+              opggRanks={opggRanks}
+              onOpggRanks={updateOpggRanks}
               identity={identity}
+              detectedAccount={detectedAccount}
               defaultPlatform={snapshot?.platform ?? ""}
               onSaveAccount={setIdentity}
               keyStatus={key}
               updateKey={setKey}
-              compact={compact}
-              onCompact={toggleCompact}
+              diagnostics={diagnostics}
+              onDiagnostics={(enabled) => {
+                localStorage.setItem(
+                  "dozor.preparationDiagnostics",
+                  String(enabled),
+                );
+                setDiagnostics(enabled);
+              }}
+              demo={demo}
               onLink={handleLink}
+            />
+          ) : page === "meta" ? (
+            <MetaPage
+              catalog={visibleCatalog}
+              demo={demo}
+              role={metaRole}
+              onRole={setMetaRole}
             />
           ) : page === "account" ? (
             <Account
-              identity={identity}
+              matchId={navigation?.matchId}
+              onMatch={(matchId) =>
+                setNavigation({ page: "account", stage, matchId })
+              }
+              identity={account}
+              local={sameAccount(account, detectedAccount)}
+              lastGameId={postGame?.gameId}
               keyStatus={key}
               catalog={catalog}
               onSettings={() => jump("settings")}
@@ -722,71 +981,41 @@ export default function App() {
               account={snapshot?.account ?? ""}
               error={error}
               demo={demo}
-              autoAccept={autoAccept}
+              catalog={catalog}
+              preparation={preparation}
               hasMatch={Boolean(game)}
-              onDraft={draftActive ? () => jump("draft") : undefined}
+              hasResult={Boolean(postGame)}
               onAnalytics={() => jump("analytics")}
-              onDemo={() => switchMode(true)}
-              onAutoAccept={updateAutoAccept}
-            />
-          ) : page === "draft" ? (
-            <Draft
-              key={draftContext}
-              catalog={visibleCatalog}
-              demo={demo}
-              active={draftActive}
-              live={demo ? demoDraft : (snapshot?.draft ?? undefined)}
-              selection={
-                currentDraft ?? (demo ? demoDraftSelection : emptyDraft)
-              }
-              onChange={(selection) =>
-                setDraftSelections((previous) => ({
-                  ...previous,
-                  [draftMode]: { context: draftContext, selection },
-                }))
-              }
-              onAnalytics={game ? () => jump("analytics") : undefined}
+              onPreparation={updatePreparation}
             />
           ) : game ? (
-            <>
-              {!demo && (!key.configured || statsIssue) && (
-                <div role="status" className="notice">
-                  <CircleAlert size={17} />
-                  <span>{issueText[statsIssue ?? "missingKey"]}</span>
-                  {key.configured && statsIssue !== "invalidKey" ? (
-                    <button
-                      className="text-button"
-                      type="button"
-                      onClick={() => setRefresh(refresh + 1)}
-                    >
-                      Обновить
-                    </button>
-                  ) : (
-                    <button
-                      className="text-button"
-                      type="button"
-                      onClick={() => jump("settings")}
-                    >
-                      Настройки <ArrowRight size={14} />
-                    </button>
-                  )}
-                </div>
-              )}
-              <Analytics
-                game={game}
-                stats={demo ? demoStats : live.stats}
-                loading={!demo && live.loading}
-                catalog={visibleCatalog}
-                platform={demo ? "ru" : (snapshot?.platform ?? "")}
-                demo={demo}
-                onLink={handleLink}
-                initialOpponent={draftOpponent ?? undefined}
-              />
-            </>
+            <Analytics
+              key={demo ? "demo" : game.id}
+              game={game}
+              ranks={demo ? demoStats : live.ranks}
+              rankIssue={demo ? undefined : live.issue}
+              histories={demo ? demoStats : live.histories}
+              historyEnabled={
+                demo ||
+                (key.configured && key.issue !== "invalidKey" && !live.opgg)
+              }
+              opgg={!demo && live.opgg}
+              onEnableOpgg={() => updateOpggRanks(true)}
+              catalog={visibleCatalog}
+              platform={demo ? "ru" : (snapshot?.platform ?? "")}
+              demo={demo}
+              onLink={handleLink}
+              loading={live.loading}
+              onRetry={live.retry}
+              onSettings={() => jump("settings")}
+              reference={matchReference}
+            />
+          ) : ending || postGame ? (
+            <MatchReport result={postGame} catalog={catalog} />
           ) : (
             <>
               <header className="page-heading">
-                <h1>Аналитика матча</h1>
+                <h1>Текущий матч</h1>
                 <p>{phase}</p>
               </header>
               <div className="panel waiting">
@@ -798,13 +1027,9 @@ export default function App() {
                   Составы команд появятся здесь, когда клиент передаст данные
                   игры.
                 </p>
-                <button
-                  className="button secondary"
-                  type="button"
-                  onClick={() => switchMode(true)}
-                >
-                  <FlaskConical size={16} /> Попробовать демо
-                </button>
+                {matchReference && (
+                  <div className="match-actions">{matchReference}</div>
+                )}
               </div>
             </>
           )}

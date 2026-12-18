@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-owned-champions"
+description = "Enables the owned_champions command without any pre-configured scope."
+commands.allow = ["owned_champions"]
+
+[[permission]]
+identifier = "deny-owned-champions"
+description = "Denies the owned_champions command without any pre-configured scope."
+commands.deny = ["owned_champions"]

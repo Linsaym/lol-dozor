@@ -1,4 +1,6 @@
-use crate::client::string;
+mod limits;
+
+use crate::client::{AccountIdentity, Game, Player, string};
 use reqwest::{Client, StatusCode, Url, header::HeaderValue};
 use serde::Serialize;
 use serde_json::Value;
@@ -35,61 +37,132 @@ pub struct KeyStatus {
 
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Stats {
+pub struct ScoutRank {
     pub rank: Option<Rank>,
-    pub matches: Vec<Recent>,
     pub issue: Option<Issue>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Profile {
-    solo: Option<Rank>,
-    flex: Option<Rank>,
-    rank_issue: Option<Issue>,
-    history: MatchHistory,
+    pub solo: Option<Rank>,
+    pub flex: Option<Rank>,
+    pub rank_issue: Option<Issue>,
+    pub history: MatchHistory,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            solo: None,
+            flex: None,
+            rank_issue: Some(Issue::Unavailable),
+            history: MatchHistory {
+                issue: Some(Issue::Unavailable),
+                ..MatchHistory::default()
+            },
+        }
+    }
 }
 
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct MatchHistory {
-    matches: Vec<Recent>,
-    issue: Option<Issue>,
+pub struct MatchHistory {
+    pub matches: Vec<Recent>,
+    pub issue: Option<Issue>,
+    pub more: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mastery: Option<Vec<Mastery>>,
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Mastery {
+    champion_id: u64,
+    level: u64,
+    points: u64,
+}
+
+fn mastery_list(data: &Value) -> Option<Vec<Mastery>> {
+    data.as_array()?
+        .iter()
+        .map(|row| {
+            Some(Mastery {
+                champion_id: row["championId"].as_u64()?,
+                level: row["championLevel"].as_u64()?,
+                points: row["championPoints"].as_u64()?,
+            })
+        })
+        .collect()
+}
+
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Rank {
-    tier: String,
-    division: String,
-    lp: u64,
-    wins: u64,
-    losses: u64,
+    pub tier: String,
+    pub division: String,
+    pub lp: u64,
+    pub wins: u64,
+    pub losses: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Recent {
-    id: String,
-    started_at: Option<u64>,
-    duration_seconds: Option<u64>,
-    queue_id: u64,
+    pub id: String,
+    pub started_at: Option<u64>,
+    pub duration_seconds: Option<u64>,
+    pub queue_id: u64,
+    pub map_id: u64,
     win: bool,
     kills: u64,
     deaths: u64,
     assists: u64,
     champion: String,
-    role: String,
+    pub champion_id: u64,
+    pub role: String,
     lane_opponent: String,
+    pub lane_opponent_id: Option<u64>,
     items: Vec<u64>,
     trinket: Option<u64>,
     cs: Option<u64>,
-    team_kills: Option<u64>,
-    patch: String,
+    pub team_kills: Option<u64>,
+    pub patch: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub participants: Vec<MatchParticipant>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub teams: Vec<MatchTeam>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account_level: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vision_score: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ahead_of_opponent: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lane_advantage: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    solo_kills: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    team_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gold_diff: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vision_diff: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    damage_share: Option<f64>,
 }
 
 const PROFILE_TTL: Duration = Duration::from_secs(15 * 60);
+const IDENTITY_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const MATCH_TTL: Duration = Duration::from_secs(3600);
+
+fn scout_queue(queue_id: Option<u64>) -> (u64, &'static str) {
+    if queue_id == Some(440) {
+        (440, "RANKED_FLEX_SR")
+    } else {
+        (420, "RANKED_SOLO_5x5")
+    }
+}
 
 pub fn route(platform: &str) -> Option<&'static str> {
     match platform {
@@ -114,20 +187,32 @@ struct State {
     key: Option<Zeroizing<String>>,
     revision: u64,
     issue: Option<Issue>,
-    retry: Option<Instant>,
-    last_request: Option<Instant>,
+    limits: limits::Limits,
     cache: HashMap<Url, (Instant, Option<Value>)>,
 }
 
 impl State {
+    fn remember(&mut self, url: Url, data: Option<Value>) {
+        if self.cache.len() >= 512
+            && !self.cache.contains_key(&url)
+            && let Some(oldest) = self
+                .cache
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(url, _)| url.clone())
+        {
+            self.cache.remove(&oldest);
+        }
+        self.cache.insert(url, (Instant::now(), data));
+    }
+
     fn status(&self) -> KeyStatus {
         KeyStatus {
             configured: self.key.is_some(),
             revision: self.revision,
-            issue: self.issue.filter(|issue| {
-                *issue != Issue::RateLimited
-                    || self.retry.is_some_and(|until| until > Instant::now())
-            }),
+            issue: self
+                .issue
+                .filter(|issue| *issue != Issue::RateLimited || self.limits.paused()),
         }
     }
 }
@@ -135,6 +220,13 @@ impl State {
 pub struct Riot {
     client: Client,
     state: Mutex<State>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RequestMode {
+    Standard,
+    KeyCheck,
+    Optional,
 }
 
 impl Riot {
@@ -177,7 +269,14 @@ impl Riot {
             Ok(())
         };
         write().map_err(|_| Issue::Storage)?;
+        let same_key = state.key.as_ref() == Some(&key);
         *state = State {
+            limits: std::mem::take(&mut state.limits),
+            cache: if same_key {
+                std::mem::take(&mut state.cache)
+            } else {
+                HashMap::new()
+            },
             key: Some(key),
             revision: state.revision + 1,
             ..State::default()
@@ -196,7 +295,7 @@ impl Riot {
             url(platform, &["lol", "status", "v4", "platform-data"]),
             revision,
             Duration::ZERO,
-            true,
+            RequestMode::KeyCheck,
         )
         .await?;
         Ok(self.status().await)
@@ -207,127 +306,315 @@ impl Riot {
         url: Url,
         revision: u64,
         ttl: Duration,
-        recheck: bool,
+        mode: RequestMode,
     ) -> Result<Value, Issue> {
-        let mut state = self.state.lock().await;
-        if state.revision != revision {
-            return Err(Issue::KeyChanged);
-        }
-        let key = state.key.as_ref().ok_or(Issue::MissingKey)?;
-        let now = Instant::now();
-        if let Some((at, data)) = state.cache.get(&url)
-            && now.duration_since(*at) < ttl
-        {
-            return data.clone().ok_or(Issue::NotFound);
-        }
-        if state.issue == Some(Issue::InvalidKey) && !recheck {
-            return Err(Issue::InvalidKey);
-        }
-        if state.retry.is_some_and(|until| now < until) {
-            return Err(Issue::RateLimited);
-        }
-        let mut header = HeaderValue::from_str(key).map_err(|_| Issue::InvalidKey)?;
-        header.set_sensitive(true);
-        if let Some(last_request) = state.last_request {
-            let wait = Duration::from_millis(65).saturating_sub(last_request.elapsed());
-            tokio::time::sleep(wait).await;
-        }
-        state.last_request = Some(Instant::now());
-        let response = self
-            .client
-            .get(url.clone())
-            .header("X-Riot-Token", header)
-            .send()
-            .await
-            .map_err(|_| Issue::Unavailable)?;
-        let issue = match response.status() {
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Issue::InvalidKey,
-            StatusCode::TOO_MANY_REQUESTS => {
-                let seconds = response
-                    .headers()
-                    .get("Retry-After")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(60);
-                state.retry = Some(Instant::now() + Duration::from_secs(seconds.clamp(1, 3600)));
-                Issue::RateLimited
+        let mut retried = false;
+        loop {
+            let mut state = self.state.lock().await;
+            if state.revision != revision {
+                return Err(Issue::KeyChanged);
             }
-            StatusCode::NOT_FOUND => Issue::NotFound,
-            status if status.is_success() => {
-                let data: Value = response.json().await.map_err(|_| Issue::Unavailable)?;
-                state.issue = None;
-                if !ttl.is_zero() {
-                    if state.cache.len() >= 512 {
-                        state.cache.clear();
+            let now = Instant::now();
+            if let Some((at, data)) = state.cache.get(&url)
+                && now.duration_since(*at)
+                    < if data.is_some() {
+                        ttl
+                    } else {
+                        ttl.min(PROFILE_TTL)
                     }
-                    state
-                        .cache
-                        .insert(url, (Instant::now(), Some(data.clone())));
-                }
-                return Ok(data);
+            {
+                return data.clone().ok_or(Issue::NotFound);
             }
-            _ => Issue::Unavailable,
-        };
-        if matches!(issue, Issue::RateLimited | Issue::InvalidKey) {
-            state.issue = Some(issue);
+            if state.issue == Some(Issue::InvalidKey) && mode != RequestMode::KeyCheck {
+                return Err(Issue::InvalidKey);
+            }
+            let key = state.key.as_ref().ok_or(Issue::MissingKey)?;
+            let mut header = HeaderValue::from_str(key).map_err(|_| Issue::InvalidKey)?;
+            header.set_sensitive(true);
+            let wait = state.limits.reserve(now);
+            if !wait.is_zero() {
+                drop(state);
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+            let response = self
+                .client
+                .get(url.clone())
+                .header("X-Riot-Token", header)
+                .send()
+                .await
+                .map_err(|_| Issue::Unavailable)?;
+            let limited = response.status() == StatusCode::TOO_MANY_REQUESTS;
+            state
+                .limits
+                .observe(response.headers(), limited, Instant::now());
+            let issue = match response.status() {
+                StatusCode::FORBIDDEN if mode == RequestMode::Optional => Issue::Unavailable,
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Issue::InvalidKey,
+                StatusCode::TOO_MANY_REQUESTS => {
+                    if !retried {
+                        retried = true;
+                        continue;
+                    }
+                    Issue::RateLimited
+                }
+                StatusCode::NOT_FOUND => Issue::NotFound,
+                status if status.is_success() => {
+                    let data: Value = response.json().await.map_err(|_| Issue::Unavailable)?;
+                    state.issue = None;
+                    if !ttl.is_zero() {
+                        state.remember(url, Some(data.clone()));
+                    }
+                    return Ok(data);
+                }
+                _ => Issue::Unavailable,
+            };
+            if matches!(issue, Issue::RateLimited | Issue::InvalidKey) {
+                state.issue = Some(issue);
+            }
+            if issue == Issue::NotFound && !ttl.is_zero() {
+                state.remember(url, None);
+            }
+            return Err(issue);
         }
-        if issue == Issue::NotFound && !ttl.is_zero() {
-            state.cache.insert(url, (Instant::now(), None));
-        }
-        Err(issue)
     }
 
-    pub async fn stats(
+    pub async fn scout_ranks(
         &self,
         platform: &str,
-        game_name: &str,
-        tag_line: &str,
-        count: usize,
+        game: &Game,
+        account: Option<&AccountIdentity>,
         revision: u64,
-    ) -> Result<Stats, Issue> {
+    ) -> Result<HashMap<String, ScoutRank>, Issue> {
+        let region = route(platform).ok_or(Issue::UnsupportedRegion)?;
+        let players: Vec<_> = game.scout_players().collect();
+        if let (Ok(game_id), Some(account)) = (game.id.parse(), account) {
+            self.cache_spectator_ids(account, region, game_id, &players, revision)
+                .await;
+        }
+        let (_, queue) = scout_queue(game.queue_id);
+        let mut ranks = HashMap::new();
+        for player in players {
+            let result = async {
+                let puuid = self
+                    .player_puuid(region, &player.game_name, &player.tag_line, revision)
+                    .await?;
+                let entries = self.ranked_entries(platform, &puuid, revision).await?;
+                entries.as_array().ok_or(Issue::Unavailable)?;
+                Ok(rank_for(&entries, queue))
+            };
+            let rank = match result.await {
+                Ok(rank) => ScoutRank { rank, issue: None },
+                Err(issue) => ScoutRank {
+                    rank: None,
+                    issue: Some(issue),
+                },
+            };
+            ranks.insert(player.slot.clone(), rank);
+        }
+        Ok(ranks)
+    }
+
+    async fn cache_spectator_ids(
+        &self,
+        account: &AccountIdentity,
+        region: &str,
+        game_id: u64,
+        players: &[&Player],
+        revision: u64,
+    ) {
+        let (missing, lookup_cost) = {
+            let state = self.state.lock().await;
+            let own_url = account_url(region, &account.game_name, &account.tag_line);
+            let own_cached = state
+                .cache
+                .get(&own_url)
+                .is_some_and(|(at, data)| data.is_some() && at.elapsed() < IDENTITY_TTL);
+            let missing: Vec<_> = players
+                .iter()
+                .map(|player| {
+                    (
+                        *player,
+                        account_url(region, &player.game_name, &player.tag_line),
+                    )
+                })
+                .filter(|(_, url)| {
+                    !state.cache.get(url).is_some_and(|(at, data)| {
+                        at.elapsed()
+                            < if data.is_some() {
+                                IDENTITY_TTL
+                            } else {
+                                PROFILE_TTL
+                            }
+                    })
+                })
+                .collect();
+            (missing, if own_cached { 1 } else { 2 })
+        };
+        if missing.len() <= lookup_cost {
+            return;
+        }
+        let Ok(puuid) = self
+            .player_puuid(region, &account.game_name, &account.tag_line, revision)
+            .await
+        else {
+            return;
+        };
+        let Ok(spectator) = self
+            .get(
+                url(
+                    &account.platform,
+                    &[
+                        "lol",
+                        "spectator",
+                        "v5",
+                        "active-games",
+                        "by-summoner",
+                        &puuid,
+                    ],
+                ),
+                revision,
+                Duration::from_secs(20),
+                RequestMode::Optional,
+            )
+            .await
+        else {
+            return;
+        };
+        let Some(participants) = spectator["participants"]
+            .as_array()
+            .filter(|_| spectator["gameId"] == game_id)
+        else {
+            return;
+        };
+        let mut state = self.state.lock().await;
+        if state.revision == revision {
+            for (player, url) in missing {
+                if let Some(puuid) = spectator_puuid(participants, player) {
+                    state.remember(url, Some(serde_json::json!({ "puuid": puuid })));
+                }
+            }
+        }
+    }
+
+    pub async fn scout_history(
+        &self,
+        platform: &str,
+        player: &Player,
+        queue_id: Option<u64>,
+        revision: u64,
+        full: bool,
+    ) -> Result<MatchHistory, Issue> {
         let region = route(platform).ok_or(Issue::UnsupportedRegion)?;
         let puuid = self
-            .player_puuid(region, game_name, tag_line, revision)
+            .player_puuid(region, &player.game_name, &player.tag_line, revision)
             .await?;
-        let mut stats = Stats::default();
-        match self.ranked_entries(platform, &puuid, revision).await {
-            Ok(data) => stats.rank = rank_for(&data, "RANKED_SOLO_5x5"),
-            Err(issue) if matches!(issue, Issue::NotFound | Issue::Unavailable) => {
-                stats.issue = Some(issue)
+        let (queue, _) = scout_queue(queue_id);
+        let mut history = self
+            .history(
+                region,
+                &puuid,
+                if full { 10 } else { 5 },
+                Some(queue),
+                revision,
+            )
+            .await;
+        history.matches.retain(|game| {
+            game.queue_id == queue && game.duration_seconds.is_some_and(|seconds| seconds >= 300)
+        });
+        // The catalog can resolve the pick by name even when the live client omits its ID.
+        // Send just the numerical mastery fields on the first pass.
+        if !full
+            && !matches!(
+                history.issue,
+                Some(Issue::InvalidKey | Issue::RateLimited | Issue::KeyChanged)
+            )
+        {
+            let endpoint = url(
+                platform,
+                &[
+                    "lol",
+                    "champion-mastery",
+                    "v4",
+                    "champion-masteries",
+                    "by-puuid",
+                    &puuid,
+                ],
+            );
+            match self
+                .get(
+                    endpoint,
+                    revision,
+                    Duration::from_secs(6 * 3600),
+                    RequestMode::Optional,
+                )
+                .await
+            {
+                Ok(data) => history.mastery = mastery_list(&data),
+                Err(issue @ (Issue::InvalidKey | Issue::RateLimited | Issue::KeyChanged)) => {
+                    history.issue = Some(issue)
+                }
+                Err(_) => {}
             }
-            Err(issue) => return Err(issue),
         }
-        let history = self.history(region, &puuid, count, revision).await;
-        stats.matches = history.matches;
-        stats.issue = history.issue.or(stats.issue);
-        Ok(stats)
+        Ok(history)
     }
 
     pub async fn profile(
         &self,
-        platform: &str,
-        game_name: &str,
-        tag_line: &str,
+        account: &AccountIdentity,
         revision: u64,
+        mut profile: Profile,
     ) -> Result<Profile, Issue> {
-        let region = route(platform).ok_or(Issue::UnsupportedRegion)?;
-        let puuid = self
-            .player_puuid(region, game_name, tag_line, revision)
-            .await?;
-        let (solo, flex, rank_issue) = match self.ranked_entries(platform, &puuid, revision).await {
-            Ok(data) => (
-                rank_for(&data, "RANKED_SOLO_5x5"),
-                rank_for(&data, "RANKED_FLEX_SR"),
-                None,
-            ),
-            Err(issue) => (None, None, Some(issue)),
+        let need_rank = profile.rank_issue.is_some();
+        let need_history = profile.history.issue.is_some();
+        if !need_rank && !need_history {
+            return Ok(profile);
+        }
+        let lookup = async {
+            let region = route(&account.platform).ok_or(Issue::UnsupportedRegion)?;
+            let puuid = self
+                .player_puuid(region, &account.game_name, &account.tag_line, revision)
+                .await?;
+            Ok((region, puuid))
         };
-        Ok(Profile {
-            solo,
-            flex,
-            rank_issue,
-            history: self.history(region, &puuid, 12, revision).await,
-        })
+        let (region, puuid) = match lookup.await {
+            Ok(result) => result,
+            Err(issue) => {
+                if need_rank && need_history && profile.history.matches.is_empty() {
+                    return Err(issue);
+                }
+                if need_rank {
+                    profile.rank_issue = Some(issue);
+                }
+                if need_history {
+                    profile.history.issue = Some(issue);
+                }
+                return Ok(profile);
+            }
+        };
+        if need_rank {
+            match self
+                .ranked_entries(&account.platform, &puuid, revision)
+                .await
+            {
+                Ok(data) => {
+                    profile.solo = rank_for(&data, "RANKED_SOLO_5x5");
+                    profile.flex = rank_for(&data, "RANKED_FLEX_SR");
+                    profile.rank_issue = None;
+                }
+                Err(issue) => profile.rank_issue = Some(issue),
+            }
+        }
+        if need_history {
+            let history = self.history(region, &puuid, 12, None, revision).await;
+            if history.issue.is_none() || history.matches.len() >= profile.history.matches.len() {
+                profile.history = history;
+            } else {
+                profile.history.issue = history.issue;
+            }
+        }
+        Ok(profile)
     }
 
     async fn player_puuid(
@@ -340,31 +627,15 @@ impl Riot {
         if !valid_part(game_name, 64) || !valid_part(tag_line, 32) {
             return Err(Issue::NotFound);
         }
-        // The local client's PUUID is not accepted by the public API.
-        // Account-V1 uses Asia for the platforms served by SEA in Match-V5.
-        let account_region = if region == "sea" { "asia" } else { region };
         let account = self
             .get(
-                url(
-                    account_region,
-                    &[
-                        "riot",
-                        "account",
-                        "v1",
-                        "accounts",
-                        "by-riot-id",
-                        game_name,
-                        tag_line,
-                    ],
-                ),
+                account_url(region, game_name, tag_line),
                 revision,
-                PROFILE_TTL,
-                false,
+                IDENTITY_TTL,
+                RequestMode::Standard,
             )
             .await?;
-        account["puuid"]
-            .as_str()
-            .filter(|value| valid_part(value, 128) && value.is_ascii())
+        public_puuid(&account)
             .map(str::to_owned)
             .ok_or(Issue::NotFound)
     }
@@ -382,7 +653,7 @@ impl Riot {
             ),
             revision,
             PROFILE_TTL,
-            false,
+            RequestMode::Standard,
         )
         .await
     }
@@ -392,6 +663,7 @@ impl Riot {
         region: &str,
         puuid: &str,
         count: usize,
+        queue: Option<u64>,
         revision: u64,
     ) -> MatchHistory {
         let mut history = MatchHistory::default();
@@ -399,10 +671,20 @@ impl Riot {
             region,
             &["lol", "match", "v5", "matches", "by-puuid", puuid, "ids"],
         );
+        // Both scouting passes share one list of IDs and the same match detail cache.
+        let list_size = if queue.is_some() { 10 } else { count };
         ids.query_pairs_mut()
-            .append_pair("count", &count.to_string());
-        match self.get(ids, revision, PROFILE_TTL, false).await {
+            .append_pair("count", &list_size.to_string());
+        if let Some(queue) = queue {
+            ids.query_pairs_mut()
+                .append_pair("queue", &queue.to_string());
+        }
+        match self
+            .get(ids, revision, PROFILE_TTL, RequestMode::Standard)
+            .await
+        {
             Ok(ids) => {
+                history.more = ids.as_array().is_some_and(|ids| ids.len() > count);
                 for id in ids
                     .as_array()
                     .into_iter()
@@ -410,16 +692,21 @@ impl Riot {
                     .filter_map(Value::as_str)
                     .take(count)
                 {
-                    let result = self
-                        .get(
-                            url(region, &["lol", "match", "v5", "matches", id]),
-                            revision,
-                            MATCH_TTL,
-                            false,
-                        )
-                        .await;
+                    let result = self.match_detail(region, id, revision).await;
                     match result {
-                        Ok(data) => history.matches.extend(recent(&data["info"], puuid, id)),
+                        Ok(data) => {
+                            let info = &data["info"];
+                            if let Some(mut record) = recent(info, puuid, id) {
+                                // Only the account page needs the entire scoreboard.
+                                if queue.is_none() {
+                                    record.participants = match_participants(info, puuid);
+                                    record.teams = match_teams(info, &record.participants);
+                                }
+                                history.matches.push(record);
+                            } else {
+                                history.issue = Some(Issue::Unavailable);
+                            }
+                        }
                         Err(issue) => {
                             history.issue = Some(issue);
                             if !matches!(issue, Issue::NotFound | Issue::Unavailable) {
@@ -433,6 +720,53 @@ impl Riot {
         }
         history
     }
+
+    async fn match_detail(&self, region: &str, id: &str, revision: u64) -> Result<Value, Issue> {
+        self.get(
+            url(region, &["lol", "match", "v5", "matches", id]),
+            revision,
+            MATCH_TTL,
+            RequestMode::Standard,
+        )
+        .await
+    }
+}
+
+fn account_url(region: &str, game_name: &str, tag_line: &str) -> Url {
+    // Account-V1 uses Asia for the platforms served by SEA in Match-V5.
+    let region = if region == "sea" { "asia" } else { region };
+    url(
+        region,
+        &[
+            "riot",
+            "account",
+            "v1",
+            "accounts",
+            "by-riot-id",
+            game_name,
+            tag_line,
+        ],
+    )
+}
+
+fn public_puuid(account: &Value) -> Option<&str> {
+    account["puuid"]
+        .as_str()
+        .filter(|value| valid_part(value, 128) && value.is_ascii())
+}
+
+fn spectator_puuid<'a>(participants: &'a [Value], player: &Player) -> Option<&'a str> {
+    let riot_id = format!("{}#{}", player.game_name, player.tag_line).to_lowercase();
+    participants
+        .iter()
+        .find(|row| {
+            row["bot"] != true
+                && row["teamId"] == player.team
+                && row["riotId"]
+                    .as_str()
+                    .is_some_and(|id| id.to_lowercase() == riot_id)
+        })
+        .and_then(public_puuid)
 }
 
 fn rank_for(data: &Value, queue: &str) -> Option<Rank> {
@@ -446,7 +780,7 @@ fn rank_for(data: &Value, queue: &str) -> Option<Rank> {
     })
 }
 
-fn number(value: &Value, field: &str) -> u64 {
+pub fn number(value: &Value, field: &str) -> u64 {
     value[field].as_u64().unwrap_or_default()
 }
 
@@ -464,6 +798,18 @@ fn match_duration_seconds(info: &Value) -> Option<u64> {
 fn recent(info: &Value, puuid: &str, id: &str) -> Option<Recent> {
     let players = info["participants"].as_array()?;
     let me = players.iter().find(|p| p["puuid"] == puuid)?;
+    let team_id = me["teamId"].as_u64().filter(|id| matches!(id, 100 | 200));
+    let damage_share = team_id.and_then(|team| {
+        let mut teammates = players.iter().filter(|p| p["teamId"] == team);
+        if teammates.clone().count() != 5 {
+            return None;
+        }
+        let damage = |p: &Value| p["totalDamageDealtToChampions"].as_f64();
+        let total = teammates.try_fold(0.0, |sum, p| Some(sum + damage(p)?))?;
+        damage(me)
+            .filter(|_| total > 0.0)
+            .map(|value| value / total)
+    });
     let team_kills = me["teamId"].as_u64().and_then(|team_id| {
         info["teams"]
             .as_array()?
@@ -472,42 +818,211 @@ fn recent(info: &Value, puuid: &str, id: &str) -> Option<Recent> {
             .as_u64()
     });
     let role = string(me, "teamPosition");
-    let lane_opponent = if role.is_empty() || info["mapId"] != 11 {
-        String::new()
-    } else {
-        players
+    let opponent = team_id.and_then(|team| {
+        if role.is_empty() || info["mapId"] != 11 {
+            return None;
+        }
+        let mut candidates = players
             .iter()
-            .find(|p| p["teamId"] != me["teamId"] && p["teamPosition"] == role)
-            .map_or_else(String::new, |p| string(p, "championName"))
+            .filter(|p| p["teamId"] == 300 - team && p["teamPosition"] == role);
+        let other = candidates.next()?;
+        candidates.next().is_none().then_some(other)
+    });
+    let difference = |field: &str| me[field].as_i64()?.checked_sub(opponent?[field].as_i64()?);
+    let metric = if role == "UTILITY" {
+        "visionScore"
+    } else {
+        "goldEarned"
     };
+    // Missing challenge values and two equal scores don't identify a lane winner.
+    let advantage = |p: &Value| p["challenges"]["laningPhaseGoldExpAdvantage"].as_f64();
+    let lane_advantage =
+        advantage(me)
+            .zip(opponent.and_then(advantage))
+            .and_then(|(ours, theirs)| match (ours, theirs) {
+                (1.0, 0.0) => Some(true),
+                (0.0, 1.0) => Some(false),
+                _ => None,
+            });
     Some(Recent {
         id: id.to_owned(),
         started_at: info["gameStartTimestamp"].as_u64(),
         duration_seconds: match_duration_seconds(info),
         queue_id: number(info, "queueId"),
-        win: me["win"].as_bool()?,
-        kills: number(me, "kills"),
-        deaths: number(me, "deaths"),
-        assists: number(me, "assists"),
+        map_id: number(info, "mapId"),
         champion: string(me, "championName"),
+        champion_id: number(me, "championId"),
         role,
-        lane_opponent,
-        items: (0..6)
-            .map(|i| number(me, &format!("item{i}")))
-            .filter(|&id| id > 0)
-            .collect(),
-        trinket: me["item6"].as_u64().filter(|&id| id > 0),
-        cs: me["totalMinionsKilled"]
-            .as_u64()
-            .zip(me["neutralMinionsKilled"].as_u64())
-            .and_then(|(lane, jungle)| lane.checked_add(jungle)),
+        lane_opponent: opponent.map_or_else(String::new, |p| string(p, "championName")),
+        lane_opponent_id: opponent.and_then(|p| p["championId"].as_u64().filter(|&id| id > 0)),
         team_kills,
-        patch: string(info, "gameVersion")
-            .split('.')
-            .take(2)
-            .collect::<Vec<_>>()
-            .join("."),
+        patch: match_patch(info),
+        account_level: me["summonerLevel"].as_u64().filter(|&level| level > 0),
+        vision_score: me["visionScore"].as_u64(),
+        team_id,
+        gold_diff: difference("goldEarned"),
+        vision_diff: difference("visionScore"),
+        damage_share,
+        lane_advantage,
+        solo_kills: me["challenges"]["soloKills"].as_u64(),
+        ahead_of_opponent: me[metric]
+            .as_u64()
+            .zip(opponent.and_then(|player| player[metric].as_u64()))
+            .map(|(ours, theirs)| ours > theirs),
+        ..Recent::from_stats(me)?
     })
+}
+
+pub fn match_patch(info: &Value) -> String {
+    info["gameVersion"]
+        .as_str()
+        .unwrap_or_default()
+        .split('.')
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn items(stats: &Value) -> Vec<u64> {
+    (0..6)
+        .map(|i| number(stats, &format!("item{i}")))
+        .filter(|&id| id > 0)
+        .collect()
+}
+
+fn cs(stats: &Value) -> Option<u64> {
+    stats["totalMinionsKilled"]
+        .as_u64()?
+        .checked_add(stats["neutralMinionsKilled"].as_u64()?)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchParticipant {
+    is_me: bool,
+    name: String,
+    team_id: Option<u64>,
+    champion: String,
+    champion_id: u64,
+    level: Option<u64>,
+    win: Option<bool>,
+    kills: Option<u64>,
+    deaths: Option<u64>,
+    assists: Option<u64>,
+    damage: Option<u64>,
+    damage_taken: Option<u64>,
+    gold: Option<u64>,
+    vision_score: Option<u64>,
+    cs: Option<u64>,
+    items: Vec<u64>,
+    trinket: Option<u64>,
+}
+
+impl MatchParticipant {
+    pub fn new(player: &Value, stats: &Value, identity: &Value, is_me: bool) -> Self {
+        let (name, tag) = crate::client::riot_id(identity);
+        let team_id = stats["playerSubteamId"]
+            .as_u64()
+            .filter(|&id| id > 0)
+            .or_else(|| player["teamId"].as_u64());
+        Self {
+            is_me,
+            name: if tag.is_empty() {
+                name
+            } else {
+                format!("{name}#{tag}")
+            },
+            team_id,
+            champion: string(player, "championName"),
+            champion_id: number(player, "championId"),
+            level: stats["champLevel"].as_u64(),
+            win: stats["win"].as_bool(),
+            kills: stats["kills"].as_u64(),
+            deaths: stats["deaths"].as_u64(),
+            assists: stats["assists"].as_u64(),
+            damage: stats["totalDamageDealtToChampions"].as_u64(),
+            damage_taken: stats["totalDamageTaken"].as_u64(),
+            gold: stats["goldEarned"].as_u64(),
+            vision_score: stats["visionScore"].as_u64(),
+            cs: cs(stats),
+            items: items(stats),
+            trinket: stats["item6"].as_u64().filter(|&id| id > 0),
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchTeam {
+    team_id: u64,
+    kills: Option<u64>,
+    gold: Option<u64>,
+    towers: Option<u64>,
+    dragons: Option<u64>,
+    barons: Option<u64>,
+}
+
+pub fn match_teams(game: &Value, players: &[MatchParticipant]) -> Vec<MatchTeam> {
+    [100, 200]
+        .into_iter()
+        .filter_map(|team_id| {
+            let members = players.iter().filter(|p| p.team_id == Some(team_id));
+            let size = members.clone().count();
+            if size == 0 {
+                return None;
+            }
+            let team = game["teams"]
+                .as_array()
+                .and_then(|teams| teams.iter().find(|t| t["teamId"] == team_id))
+                .unwrap_or(&Value::Null);
+            // Match-V5 nests objectives, LCU supplies flat counters.
+            let objective = |name: &str, field: &str| {
+                team["objectives"][name]["kills"]
+                    .as_u64()
+                    .or_else(|| team[field].as_u64())
+            };
+            let total = |stat: fn(&MatchParticipant) -> Option<u64>| {
+                if size != 5 {
+                    return None;
+                }
+                members
+                    .clone()
+                    .try_fold(0_u64, |sum, p| sum.checked_add(stat(p)?))
+            };
+            Some(MatchTeam {
+                team_id,
+                kills: objective("champion", "championKills").or_else(|| total(|p| p.kills)),
+                gold: total(|p| p.gold),
+                towers: objective("tower", "towerKills"),
+                dragons: objective("dragon", "dragonKills"),
+                barons: objective("baron", "baronKills"),
+            })
+        })
+        .collect()
+}
+
+fn match_participants(info: &Value, puuid: &str) -> Vec<MatchParticipant> {
+    info["participants"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| MatchParticipant::new(p, p, p, p["puuid"] == puuid))
+        .collect()
+}
+
+impl Recent {
+    pub fn from_stats(stats: &Value) -> Option<Self> {
+        Some(Self {
+            win: stats["win"].as_bool()?,
+            kills: number(stats, "kills"),
+            deaths: number(stats, "deaths"),
+            assists: number(stats, "assists"),
+            items: items(stats),
+            trinket: stats["item6"].as_u64().filter(|&id| id > 0),
+            cs: cs(stats),
+            ..Self::default()
+        })
+    }
 }
 
 pub fn valid_part(value: &str, max: usize) -> bool {
@@ -592,6 +1107,166 @@ mod tests {
         assert_eq!(route("oc1"), Some("sea"));
         assert_eq!(route("example.com"), None);
         assert!(!valid_part("../puuid", 128));
+    }
+
+    #[test]
+    fn spectator_only_matches_visible_riot_ids_on_the_correct_team() {
+        let player = Player {
+            game_name: "Delta".into(),
+            tag_line: "RU1".into(),
+            team: 200,
+            ..Player::default()
+        };
+        let rows = [
+            json!({"teamId":200, "puuid":"hidden"}),
+            json!({"teamId":100, "riotId":"Delta#RU1", "puuid":"wrong"}),
+            json!({"teamId":200, "riotId":"Delta#NA1", "puuid":"other"}),
+            json!({"teamId":200, "riotId":"delta#ru1", "puuid":"match"}),
+        ];
+        assert_eq!(spectator_puuid(&rows[..3], &player), None);
+        assert_eq!(spectator_puuid(&rows, &player), Some("match"));
+    }
+
+    #[test]
+    fn mastery_keeps_just_the_pick_level_and_points() {
+        let rows = json!([
+            {"championId":266, "championLevel":18, "championPoints":145500, "puuid":"private"},
+            {"championId":58, "championLevel":12, "championPoints":94500}
+        ]);
+        let mastery = mastery_list(&rows).unwrap();
+        assert_eq!(mastery.len(), 2);
+        assert_eq!(
+            serde_json::to_value(&mastery[0]).unwrap(),
+            json!({
+                "championId":266, "level":18, "points":145500
+            })
+        );
+        assert!(mastery_list(&json!([{"championId":58}])).is_none());
+    }
+
+    #[test]
+    fn lane_advantage_requires_an_unambiguous_comparison() {
+        let mut info = json!({
+            "mapId": 11,
+            "participants": [
+                {"puuid":"a","teamId":100,"teamPosition":"TOP","goldEarned":9200,"win":true,
+                 "challenges":{"laningPhaseGoldExpAdvantage":1,"soloKills":2}},
+                {"puuid":"b","teamId":200,"teamPosition":"TOP","goldEarned":11500,"win":false}
+            ]
+        });
+        let get = |data: &Value| recent(data, "a", "RU_124").unwrap();
+        assert_eq!(get(&info).lane_advantage, None);
+        info["participants"][1]["challenges"] = json!({"laningPhaseGoldExpAdvantage":1});
+        assert_eq!(get(&info).lane_advantage, None);
+        info["participants"][1]["challenges"]["laningPhaseGoldExpAdvantage"] = json!(0);
+        let record = get(&info);
+        assert_eq!(record.lane_advantage, Some(true));
+        assert_eq!(record.solo_kills, Some(2));
+        assert_eq!(record.ahead_of_opponent, Some(false));
+        assert_eq!(
+            recent(&info, "b", "RU_124").unwrap().lane_advantage,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn scouting_uses_only_the_matching_opponent_and_own_team_damage() {
+        let mut info = json!({
+            "mapId":11,
+            "participants":[
+                {"puuid":"a","teamId":200,"teamPosition":"TOP","win":true,"goldEarned":10000,"visionScore":31,"totalDamageDealtToChampions":3000},
+                {"teamId":200,"totalDamageDealtToChampions":2000},
+                {"teamId":200,"totalDamageDealtToChampions":1000},
+                {"teamId":200,"totalDamageDealtToChampions":2500},
+                {"teamId":200,"totalDamageDealtToChampions":1500},
+                {"teamId":100,"teamPosition":"TOP","goldEarned":11100,"visionScore":25,"totalDamageDealtToChampions":30000}
+            ]
+        });
+        let game = recent(&info, "a", "RU_400").unwrap();
+        assert_eq!(game.team_id, Some(200));
+        assert_eq!(game.damage_share, Some(0.30));
+        assert_eq!(game.gold_diff, Some(-1100));
+        assert_eq!(game.vision_diff, Some(6));
+        info["participants"][1]["totalDamageDealtToChampions"] = Value::Null;
+        info["participants"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"teamId":100,"teamPosition":"TOP","goldEarned":1000}));
+        let game = recent(&info, "a", "RU_401").unwrap();
+        assert_eq!(game.gold_diff, None);
+        assert_eq!(game.damage_share, None);
+    }
+
+    #[test]
+    fn scouting_compares_support_vision_instead_of_gold() {
+        let info = json!({
+            "mapId": 11,
+            "participants": [
+                {"puuid":"a","teamId":100,"teamPosition":"UTILITY","summonerLevel":44,
+                    "visionScore":63,"goldEarned":9800,"win":true},
+                {"puuid":"b","teamId":200,"teamPosition":"UTILITY","visionScore":56,"goldEarned":10200}
+            ]
+        });
+        let game = recent(&info, "a", "RU_124").unwrap();
+        assert_eq!(game.account_level, Some(44));
+        assert_eq!(game.ahead_of_opponent, Some(true));
+        assert_eq!(scout_queue(Some(440)), (440, "RANKED_FLEX_SR"));
+        assert_eq!(scout_queue(Some(450)), (420, "RANKED_SOLO_5x5"));
+    }
+
+    #[test]
+    fn account_team_totals_require_complete_stats_and_support_both_objective_formats() {
+        let members = vec![json!({"teamId":100, "goldEarned":10200,"kills":3}); 5];
+        let mut game = json!({
+            "participants":members,
+            "teams":[
+                {"teamId":200,"towerKills":3,"dragonKills":0,"baronKills":1},
+                {"teamId":100,"objectives":{"champion":{"kills":16},"tower":{"kills":9},"dragon":{"kills":4}}}
+            ]
+        });
+        game["participants"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"teamId":200,"goldEarned":8200}));
+        let parse = |game: &Value| match_teams(game, &match_participants(game, "own"));
+        let teams = parse(&game);
+        assert_eq!(teams[0].gold, Some(51000));
+        assert_eq!(teams[0].kills, Some(16));
+        assert_eq!(teams[0].towers, Some(9));
+        assert_eq!(teams[0].dragons, Some(4));
+        assert_eq!(teams[0].barons, None);
+        assert_eq!(teams[1].gold, None);
+        assert_eq!(teams[1].towers, Some(3));
+        assert_eq!(teams[1].dragons, Some(0));
+        assert_eq!(teams[1].barons, Some(1));
+        game["teams"] = Value::Null;
+        game["participants"][2]["goldEarned"] = Value::Null;
+        let teams = parse(&game);
+        assert_eq!(teams[0].gold, None);
+        assert_eq!(teams[0].kills, Some(15));
+    }
+
+    #[test]
+    fn account_scoreboard_uses_match_v5_stats_without_exposing_puuids() {
+        let info = json!({"participants":[
+            {"puuid":"private", "teamId":200, "riotIdGameName":"Alpha", "riotIdTagline":"RU1",
+             "championName":"Ahri", "win":true, "champLevel":17, "totalDamageDealtToChampions":23210,
+             "totalDamageTaken":16450, "goldEarned":14400, "item0":3089, "item6":3364,
+             "totalMinionsKilled":150, "neutralMinionsKilled":12},
+            {"puuid":"b", "teamId":100, "win":false, "championName":"Lux"}
+        ]});
+        let players = serde_json::to_value(match_participants(&info, "private")).unwrap();
+        assert!(!players.to_string().contains("private"));
+        assert_eq!(players[0]["name"], "Alpha#RU1");
+        assert_eq!(players[0]["damage"], 23210);
+        assert_eq!(players[0]["damageTaken"], 16450);
+        assert_eq!(players[0]["gold"], 14400);
+        assert_eq!(players[0]["cs"], 162);
+        assert_eq!(players[0]["level"], 17);
+        assert_eq!(players[0]["teamId"], 200);
+        assert_eq!(players[0]["isMe"], true);
+        assert_eq!(players[1]["champion"], "Lux");
+        assert!(players[1]["damage"].is_null());
     }
 
     #[test]

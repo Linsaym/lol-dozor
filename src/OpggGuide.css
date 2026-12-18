@@ -1,0 +1,123 @@
+.opgg-guide {
+  margin-top: 12px;
+  padding: 16px;
+  font-size: 13px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+.opgg-guide header,
+.opgg-equipment,
+.opgg-metrics {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+.opgg-guide header,
+.opgg-metrics {
+  justify-content: space-between;
+}
+.opgg-guide .opponent-picker select {
+  appearance: auto;
+  padding-right: 6px;
+}
+.opgg-guide h3 {
+  font-size: 16px;
+}
+.opgg-guide p,
+.opgg-guide h4,
+.opgg-metrics dd {
+  margin: 0;
+}
+.opgg-guide [role="status"],
+.opgg-guide h4:not(:first-child) {
+  margin-top: 12px;
+}
+.opgg-metrics {
+  padding: 12px 0;
+  margin: 12px 0;
+  border-block: 1px solid var(--line);
+}
+.opgg-guide dt,
+.opgg-guide small,
+.opgg-equipment span {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+.opgg-metrics dd {
+  font-size: 16px;
+  font-weight: 600;
+}
+.opgg-metrics div:first-child dd,
+.opgg-guide h4,
+.opgg-tip strong {
+  color: var(--copper-light);
+}
+.opgg-columns {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr));
+  gap: 14px 28px;
+}
+.opgg-equipment {
+  margin-top: 8px;
+  gap: 6px;
+}
+.opgg-equipment span {
+  min-width: 66px;
+}
+.opgg-equipment small {
+  margin-left: auto;
+}
+.opgg-equipment div,
+.opgg-skills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+.opgg-equipment img {
+  border-radius: 4px;
+}
+.opgg-skills {
+  margin-top: 5px;
+}
+.opgg-skills kbd {
+  background: var(--surface-raised);
+  border: 1px solid var(--line);
+  padding: 2px 4px;
+  border-radius: 4px;
+  font:
+    600 12px "Segoe UI",
+    sans-serif;
+}
+.opgg-guide .opgg-tip {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.opgg-tip strong {
+  margin-right: 6px;
+}
+.opgg-adjustments {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.opgg-adjustments > div {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(224px, 100%), 1fr));
+  gap: 12px;
+  margin-top: 8px;
+}
+.opgg-adjustments > div > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.opgg-adjustments img {
+  border-radius: 5px;
+}
+.opgg-adjustments small {
+  display: block;
+}

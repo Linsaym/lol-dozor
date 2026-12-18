@@ -1,0 +1,644 @@
+.meta-page {
+  container: meta / inline-size;
+  font-variant-numeric: tabular-nums;
+  --meta-top: calc(var(--window-bar-height) + 70px);
+  --meta-gap: 16px;
+}
+.meta-head,
+.meta-roles,
+.meta-search,
+.meta-roles button,
+.meta-rank,
+.meta-trend,
+.meta-leader-stats,
+.meta-leader-rank,
+.meta-pairs > div,
+.meta-details header,
+.meta-details h3,
+.meta-partner-title,
+.meta-issue {
+  display: flex;
+  align-items: center;
+}
+.meta-head {
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+.meta-head h1 {
+  font-size: 30px;
+  line-height: 1.1;
+  letter-spacing: -0.04em;
+}
+.meta-head .draft-source {
+  font-size: 11px;
+  margin: 4px 0 0;
+}
+.meta-roles {
+  padding: 4px;
+  background: #1a1e1d;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  gap: 3px;
+}
+.meta-page button {
+  background: none;
+  color: inherit;
+  padding: 0;
+  border: 0;
+}
+.meta-roles button,
+.meta-partner-title button {
+  border: 1px solid transparent;
+  color: var(--muted);
+  border-radius: 6px;
+}
+.meta-roles button {
+  gap: 7px;
+  min-height: 36px;
+  padding: 0 clamp(8px, 1.3cqw, 20px);
+  font-size: 13px;
+  font-weight: 600;
+  justify-content: center;
+}
+.meta-roles button:hover,
+.meta-partner-title button:hover {
+  background: #2b302d;
+  color: var(--text);
+}
+.meta-roles button[aria-pressed="true"],
+.meta-partner-title button[aria-pressed="true"] {
+  color: #ffb784;
+  background: #392c23;
+  border-color: #785039;
+}
+.meta-search {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  gap: 8px;
+  padding: 0 12px;
+  color: var(--muted);
+  background: #191d1b;
+  width: clamp(170px, 20cqw, 270px);
+  height: 40px;
+}
+.meta-search:focus-within {
+  border-color: var(--copper);
+}
+.meta-search input {
+  border: none;
+  outline: none;
+  background: none;
+  min-width: 0;
+  width: 100%;
+  font-size: 13px;
+  color: var(--text);
+}
+.meta-search input::placeholder {
+  color: var(--muted);
+}
+.meta-page .text-button {
+  color: var(--copper-light);
+  text-decoration: underline;
+}
+.meta-issue {
+  margin: 8px 0;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.meta-leaders {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--meta-gap);
+  margin-bottom: var(--meta-gap);
+}
+.meta-page .meta-leader {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  text-align: left;
+  min-height: clamp(124px, 10.4cqw, 164px);
+  padding: clamp(12px, 1.25cqw, 21px);
+  border: 1px solid #444c47;
+  border-radius: 12px;
+  background: linear-gradient(115deg, #231f1c, #454d47);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 6px;
+}
+.meta-leader .meta-splash {
+  z-index: -2;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 29%;
+  transition: transform 0.24s ease;
+}
+.meta-leader > .portrait {
+  position: absolute;
+  right: 9%;
+  top: 20%;
+  width: 78px;
+  height: 78px;
+  z-index: -2;
+}
+.meta-leader:before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background:
+    linear-gradient(
+      90deg,
+      rgba(13, 16, 15, 0.98) 0%,
+      rgba(13, 16, 15, 0.82) 23%,
+      rgba(13, 16, 15, 0) 84%
+    ),
+    linear-gradient(0deg, #0b0d0ddd, transparent 58%);
+}
+.meta-leader:hover .meta-splash {
+  transform: scale(1.05);
+}
+.meta-leader:hover {
+  border-color: var(--copper-light);
+}
+.meta-leader[aria-pressed="true"] {
+  border-color: #e7945d;
+  box-shadow: inset 0 0 0 1px #e7945d44;
+}
+.meta-leader > strong {
+  font-size: clamp(19px, 1.85cqw, 32px);
+  line-height: 1.08;
+  letter-spacing: -0.025em;
+  text-shadow: 0 1px 5px #090b09;
+}
+.meta-leader-rank {
+  gap: 10px;
+  color: #ffd2af;
+  font-weight: 700;
+  font-size: 15px;
+}
+.meta-leader-stats {
+  gap: clamp(11px, 1.6cqw, 25px);
+  text-shadow: 0 1px 4px #000;
+}
+.meta-leader-stats span {
+  color: #d5d9d5;
+  font-size: 11px;
+}
+.meta-leader-stats b {
+  display: block;
+  color: white;
+  font-size: clamp(13px, 1.1cqw, 17px);
+}
+.meta-leader-stats span:first-child b {
+  color: #9ce3be;
+}
+.meta-tier {
+  --grade: #c1c7c7;
+  display: inline-grid;
+  place-items: center;
+  min-width: 30px;
+  height: 25px;
+  padding: 0 3px;
+  color: var(--grade);
+  background: color-mix(in srgb, var(--grade) 12%, #171c1b);
+  border: 1px solid color-mix(in srgb, var(--grade) 32%, transparent);
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 750;
+  vertical-align: middle;
+}
+.meta-tier[data-tier="0"] {
+  --grade: #ff909c;
+}
+.meta-tier[data-tier="1"] {
+  --grade: #ffbb73;
+}
+.meta-tier[data-tier="2"] {
+  --grade: #84d5a5;
+}
+.meta-tier[data-tier="3"] {
+  --grade: #82bcfa;
+}
+.meta-tier[data-tier="4"] {
+  --grade: #bd9feb;
+}
+.meta-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 65fr) minmax(330px, 35fr);
+  gap: var(--meta-gap);
+  align-items: start;
+}
+.meta-table {
+  overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: #555d58 transparent;
+  max-height: calc(100dvh - var(--meta-top) - 16px);
+}
+.meta-table table {
+  border-collapse: separate;
+  border-spacing: 0;
+  width: 100%;
+  font-size: 13px;
+  white-space: nowrap;
+  text-align: center;
+}
+.meta-table th,
+.meta-table td {
+  padding: 8px clamp(4px, 0.7cqw, 13px);
+}
+.meta-table thead th {
+  background: #282e2a;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  color: #c0c8c3;
+  font-size: 12px;
+  font-weight: 600;
+  height: 43px;
+}
+.meta-table thead button {
+  display: inline-flex;
+  font-weight: inherit;
+  align-items: center;
+  gap: 2px;
+  font-size: inherit;
+}
+.meta-table
+  thead
+  :is([aria-sort="ascending"], [aria-sort="descending"], button:hover) {
+  color: var(--copper-light);
+}
+.meta-table th:nth-child(2) {
+  text-align: left;
+}
+.meta-table tbody tr {
+  cursor: pointer;
+  background: #1e2321;
+}
+.meta-table tbody tr > * {
+  border-top: 1px solid #303633;
+}
+.meta-table tbody tr:hover {
+  background: #282e2a;
+}
+.meta-table tbody tr.is-selected {
+  background: #372d25;
+}
+.meta-table tr.is-selected td:first-child {
+  box-shadow: inset 3px 0 var(--copper);
+}
+.meta-table tbody th button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-weight: 650;
+  font-size: 14px;
+  text-align: left;
+}
+.meta-table tbody th button > span:last-child {
+  max-width: clamp(78px, 9cqw, 157px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.meta-table tbody th .portrait {
+  width: 38px;
+  height: 38px;
+  border-radius: 8px;
+}
+.meta-table .is-selected th .portrait {
+  border-color: var(--copper-light);
+}
+.meta-rank {
+  gap: 6px;
+  justify-content: flex-end;
+  color: #d9dedb;
+}
+.meta-trend {
+  font-size: 11px;
+  color: var(--muted);
+  min-width: 27px;
+  justify-content: center;
+}
+.meta-trend.rise,
+.meta-meter.wins {
+  color: var(--green);
+}
+.meta-trend.fall {
+  color: var(--red);
+}
+.meta-meter {
+  width: 12%;
+  --meter: #7fc8a1;
+}
+.meta-meter.pick {
+  --meter: #82b5df;
+}
+.meta-meter.ban {
+  --meter: #dc8481;
+}
+.meta-meter > div {
+  height: 4px;
+  background: #ffffff14;
+  border-radius: 3px;
+  width: 86%;
+  margin: 6px auto 0;
+  overflow: hidden;
+}
+.meta-meter > div span {
+  display: block;
+  height: 100%;
+  background: var(--meter);
+  border-radius: 3px;
+}
+.meta-counters,
+.meta-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+.meta-counters .portrait,
+.meta-loading i {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 1px solid #505954;
+}
+.meta-loading i {
+  background: #ffffff09;
+  border-color: transparent;
+}
+.meta-side {
+  position: sticky;
+  top: var(--meta-top);
+  min-width: 0;
+  scroll-margin-top: var(--meta-top);
+  max-height: calc(100dvh - var(--meta-top) - 16px);
+  overflow: auto;
+  scrollbar-width: thin;
+}
+.meta-details {
+  overflow: hidden;
+  container-type: inline-size;
+}
+.meta-details header,
+.meta-details section {
+  padding: 14px clamp(12px, 1.25cqw, 20px);
+}
+.meta-details header {
+  gap: 12px;
+  background: linear-gradient(105deg, #3b3028, #242724 80%);
+}
+.meta-details header .portrait {
+  width: 58px;
+  height: 58px;
+  border-radius: 10px;
+  border-color: #95674a;
+}
+.meta-details header h2 {
+  font-size: 21px;
+  letter-spacing: -0.02em;
+  line-height: 1.35;
+  margin: 0 0 3px;
+}
+.meta-details header b {
+  margin-left: auto;
+  font-size: 19px;
+  color: var(--green);
+  text-align: right;
+}
+.meta-details small {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+.meta-details header b small {
+  display: block;
+  font-size: 11px;
+}
+.meta-details section {
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+}
+.meta-details h3 {
+  margin: 0 0 10px;
+  gap: 7px;
+  font-size: 14px;
+}
+.meta-details h3 svg {
+  color: var(--copper-light);
+}
+.meta-details h3 small {
+  margin-left: auto;
+  font-size: 11px;
+}
+.meta-details p {
+  color: #c6cfc9;
+  line-height: 1.55;
+  font-size: 13px;
+}
+.meta-details p + p {
+  margin-top: 5px;
+}
+.meta-details p strong {
+  color: var(--text);
+}
+.meta-build {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 10px;
+}
+.meta-equipment div {
+  display: flex;
+  gap: 3px;
+  margin-top: 5px;
+}
+.meta-equipment img {
+  width: clamp(24px, 7.2cqw, 38px);
+  height: auto;
+  aspect-ratio: 1;
+  border: 1px solid #555e59;
+  border-radius: 5px;
+}
+.meta-skills {
+  display: flex;
+  gap: 3px;
+  margin-top: 11px;
+  flex-wrap: wrap;
+}
+.meta-skills kbd {
+  font:
+    600 11px "Segoe UI",
+    sans-serif;
+  text-align: center;
+  flex: 1 0 15px;
+  max-width: 25px;
+  line-height: 21px;
+  border-radius: 4px;
+  background: #343c37;
+}
+.meta-pairs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.meta-pairs > div {
+  min-width: 0;
+  gap: 7px;
+}
+.meta-pairs span:last-child {
+  min-width: 0;
+}
+.meta-pairs strong,
+.meta-pairs b {
+  display: block;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.meta-pairs b {
+  font-weight: 500;
+  margin-top: 2px;
+  color: var(--green);
+}
+.meta-details section:nth-last-child(2) .meta-pairs b {
+  color: var(--red);
+}
+.meta-partner-title {
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+.meta-partner-title h3 {
+  margin: 0;
+}
+.meta-partner-title button {
+  padding: 4px;
+}
+.meta-partner-title svg {
+  width: 16px;
+  height: 16px;
+}
+.meta-details section[role="status"] {
+  display: flex;
+  gap: 8px;
+  color: var(--muted);
+}
+@container meta (max-width:1150px) {
+  .meta-table th,
+  .meta-table td {
+    padding-inline: 4px;
+  }
+  .meta-table tbody th button {
+    font-size: 13px;
+    gap: 5px;
+  }
+  .meta-counters .portrait,
+  .meta-loading i {
+    width: 24px;
+    height: 24px;
+  }
+  .meta-counters,
+  .meta-loading {
+    gap: 2px;
+  }
+  .meta-table thead th {
+    font-size: 11px;
+  }
+  .meta-table table {
+    font-size: 12px;
+  }
+  .meta-meter {
+    width: 10%;
+  }
+  .meta-rank {
+    gap: 3px;
+  }
+}
+@container meta (max-width:965px) {
+  .meta-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .meta-table {
+    max-height: 51vh;
+  }
+  .meta-side {
+    position: static;
+    max-height: none;
+    overflow: visible;
+  }
+  .meta-roles button {
+    padding: 0 11px;
+  }
+  .meta-roles button span {
+    display: none;
+  }
+  .meta-leader-stats span:last-child {
+    display: none;
+  }
+}
+@container meta (max-width:655px) {
+  .meta-head {
+    gap: 10px;
+  }
+  .meta-head h1 {
+    font-size: 24px;
+  }
+  .meta-roles {
+    order: 3;
+    flex: 1 0 100%;
+    justify-content: space-evenly;
+  }
+  .meta-roles button {
+    flex: 1;
+  }
+  .meta-page .meta-leader {
+    padding: 9px;
+    min-height: 112px;
+  }
+  .meta-leader > strong {
+    font-size: 16px;
+  }
+  .meta-leader-stats span:nth-child(2) {
+    display: none;
+  }
+  .meta-leaders {
+    gap: 6px;
+  }
+  .meta-table table {
+    min-width: 590px;
+  }
+}
+@container (max-width:385px) {
+  .meta-details header .portrait {
+    width: 46px;
+    height: 46px;
+  }
+  .meta-details header h2 {
+    font-size: 17px;
+  }
+  .meta-details section {
+    padding: 11px;
+  }
+  .meta-details p {
+    font-size: 12px;
+  }
+  .meta-pairs .portrait {
+    width: 26px;
+    height: 26px;
+  }
+  .meta-pairs > div {
+    gap: 4px;
+  }
+  .meta-skills {
+    gap: 2px;
+  }
+}

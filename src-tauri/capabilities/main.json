@@ -6,15 +6,23 @@
   "permissions": [
     "core:window:allow-close",
     "core:window:allow-minimize",
+    "core:window:allow-is-maximized",
+    "core:window:allow-toggle-maximize",
     "core:window:allow-start-dragging",
     "core:window:allow-internal-toggle-maximize",
     "allow-client-snapshot",
-    "allow-set-auto-accept",
+    "allow-set-preparation",
+    "allow-show-preparation-log",
     "allow-key-status",
     "allow-save-key",
     "allow-check-key",
+    "allow-scout-ranks",
+    "allow-opgg-rank",
+    "allow-opgg-matchup",
+    "allow-opgg-draft",
     "allow-player-stats",
     "allow-account-profile",
+    "allow-owned-champions",
     "allow-open-reference"
   ]
 }

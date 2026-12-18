@@ -18,15 +18,34 @@ export interface Player {
   gameName: string;
   tagLine: string;
   role: string;
-  level?: number;
   isMe: boolean;
 }
 
 export interface Match {
   id: string;
   queue: string;
+  queueId?: number | null;
   map: string;
+  scoutingReady: boolean;
   players: Player[];
+}
+
+export interface PlayerPerformance {
+  kda: { kills: number; deaths: number; assists: number } | null;
+  cs: number | null;
+  items: number[];
+}
+
+export interface PostGame {
+  gameId: number;
+  championId: number | null;
+  durationSeconds: number | null;
+  win: boolean | null;
+  invalid: boolean;
+  performance: PlayerPerformance;
+  gold: number | null;
+  damage: number | null;
+  lpDelta: number | null;
 }
 
 export interface Snapshot {
@@ -34,9 +53,11 @@ export interface Snapshot {
   connected: boolean;
   platform: string;
   account: string;
+  accountIdentity?: AccountIdentity | null;
   game: Match | null;
   draft?: DraftState | null;
   draftContext?: number | null;
+  postGame?: PostGame | null;
 }
 
 export interface DraftState {
@@ -48,6 +69,7 @@ export interface DraftState {
   banned: number[];
   pickable: number[] | null;
   duplicatePicks: boolean;
+  runes?: { name: string; styles: string[]; perks: string[] } | null;
 }
 
 export interface Rank {
@@ -64,22 +86,83 @@ export interface Recent {
   deaths: number;
   assists: number;
   champion: string;
+  championId?: number;
   role: string;
   laneOpponent: string;
+  laneOpponentId?: number | null;
   items: number[];
   patch: string;
 }
 
-export interface Stats {
+export interface ScoutRank {
   rank: Rank | null;
-  matches: Recent[];
   issue?: Issue | null;
+}
+
+export interface ScoutHistory {
+  matches: ScoutMatch[];
+  mastery?: { championId: number; level: number; points: number }[];
+  issue?: Issue | null;
+  more?: boolean;
+}
+
+export interface ScoutMatch extends Recent {
+  id: string;
+  teamId?: number;
+  goldDiff?: number;
+  visionDiff?: number;
+  damageShare?: number;
+  startedAt?: number | null;
+  durationSeconds?: number | null;
+  soloKills?: number;
+  laneAdvantage?: boolean;
+  accountLevel?: number;
+  teamKills?: number | null;
+  visionScore?: number;
+  aheadOfOpponent?: boolean;
+}
+
+export function scoutQueue(queueId?: number | null) {
+  return queueId === 440 ? "Flex" : "Solo/Duo";
 }
 
 export interface AccountIdentity {
   platform: string;
   gameName: string;
   tagLine: string;
+}
+
+export function sameAccount(
+  first?: AccountIdentity | null,
+  second?: AccountIdentity | null,
+) {
+  return Boolean(
+    first &&
+    second &&
+    first.platform === second.platform &&
+    first.gameName.toLowerCase() === second.gameName.toLowerCase() &&
+    first.tagLine.toLowerCase() === second.tagLine.toLowerCase(),
+  );
+}
+
+export interface MatchParticipant {
+  isMe: boolean;
+  name: string;
+  teamId: number | null;
+  champion: string;
+  championId: number;
+  level: number | null;
+  win: boolean | null;
+  kills: number | null;
+  deaths: number | null;
+  assists: number | null;
+  damage: number | null;
+  damageTaken: number | null;
+  gold: number | null;
+  visionScore: number | null;
+  cs: number | null;
+  items: number[];
+  trinket: number | null;
 }
 
 export interface AccountMatch extends Recent {
@@ -90,6 +173,15 @@ export interface AccountMatch extends Recent {
   trinket: number | null;
   cs: number | null;
   teamKills: number | null;
+  participants?: MatchParticipant[];
+  teams?: {
+    teamId: number;
+    kills: number | null;
+    gold: number | null;
+    towers: number | null;
+    dragons: number | null;
+    barons: number | null;
+  }[];
 }
 
 export interface AccountProfile {
@@ -106,6 +198,13 @@ export interface KeyStatus {
   configured: boolean;
   revision: number;
   issue?: Issue | null;
+}
+
+export interface PreparationSettings {
+  autoAccept: boolean;
+  picks: readonly (number | null)[];
+  bans: readonly (number | null)[];
+  diagnostics?: boolean;
 }
 
 export const issueText: Record<Issue, string> = {
@@ -130,44 +229,64 @@ export function errorText(error: unknown) {
 
 export const desktop = isTauri();
 export const getSnapshot = () => invoke<Snapshot>("client_snapshot");
-export const setAutoAccept = (enabled: boolean) =>
-  invoke<void>("set_auto_accept", { enabled });
+export const setPreparation = (settings: PreparationSettings) =>
+  invoke<void>("set_preparation", { settings });
+export const showPreparationLog = () => invoke<void>("show_preparation_log");
 export const getKeyStatus = () => invoke<KeyStatus>("key_status");
 export const saveKey = (key: string) => invoke<KeyStatus>("save_key", { key });
 export const checkKey = () => invoke<KeyStatus>("check_key");
-export const getStats = (gameId: string, slot: string, revision: number) =>
-  invoke<Stats>("player_stats", { gameId, slot, revision });
+export const getScoutRanks = (gameId: string, revision: number) =>
+  invoke<Record<string, ScoutRank>>("scout_ranks", { gameId, revision });
+export const getOpggRank = (gameId: string, slot: string) =>
+  invoke<Rank | null>("opgg_rank", { gameId, slot });
+export const getScoutHistory = (
+  gameId: string,
+  slot: string,
+  revision: number,
+  full: boolean,
+) => invoke<ScoutHistory>("player_stats", { gameId, slot, revision, full });
 export const getAccountProfile = (
   identity: AccountIdentity,
   revision: number,
 ) => invoke<AccountProfile>("account_profile", { ...identity, revision });
+export const getOwnedChampions = (account: AccountIdentity) =>
+  invoke<number[]>("owned_champions", { account });
 
-const graphRegions: Record<string, string> = {
-  ru: "ru",
-  euw1: "euw",
-  eun1: "eune",
-  na1: "na",
-  kr: "kr",
-  jp1: "jp",
-  br1: "br",
-  la1: "lan",
-  la2: "las",
-  oc1: "oce",
-  tr1: "tr",
-  me1: "me",
-  ph2: "sg",
-  sg2: "sg",
-  th2: "sg",
-  tw2: "tw",
-  vn2: "vn",
-};
+const graphRegions = new Map(
+  Object.entries({
+    ru: "ru",
+    euw1: "euw",
+    eun1: "eune",
+    na1: "na",
+    kr: "kr",
+    jp1: "jp",
+    br1: "br",
+    la1: "lan",
+    la2: "las",
+    oc1: "oce",
+    tr1: "tr",
+    me1: "me",
+    ph2: "sg",
+    sg2: "sg",
+    th2: "sg",
+    tw2: "tw",
+    vn2: "vn",
+  }),
+);
 
-export const accountPlatforms = Object.entries(graphRegions)
+export const accountPlatforms = [...graphRegions]
   .filter(([platform]) => platform !== "ph2" && platform !== "th2")
   .map(([platform, region]) => ({
     platform,
     label: platform === "sg2" ? "SEA" : region.toUpperCase(),
   }));
+
+function riotIdPath(gameName: string, tagLine: string) {
+  if (!gameName.trim() || !tagLine.trim()) return null;
+  const segment = (value: string) =>
+    encodeURIComponent(value.trim()).replace(/%20/g, "+").replace(/-/g, "%2D");
+  return `${segment(gameName)}-${segment(tagLine)}`;
+}
 
 export function profileUrl(
   platform: string,
@@ -175,12 +294,21 @@ export function profileUrl(
   tagLine: string,
   period: "last-30-days" | "overview" = "last-30-days",
 ) {
-  const region = graphRegions[platform];
-  if (!region || !gameName.trim() || !tagLine.trim()) return null;
-  const segment = (value: string) =>
-    encodeURIComponent(value.trim()).replace(/%20/g, "+").replace(/-/g, "%2D");
-  const path = `https://www.leagueofgraphs.com/ru/summoner/${region}/${segment(gameName)}-${segment(tagLine)}`;
+  const region = graphRegions.get(platform);
+  const id = riotIdPath(gameName, tagLine);
+  if (!region || !id) return null;
+  const path = `https://www.leagueofgraphs.com/ru/summoner/${region}/${id}`;
   return period === "overview" ? path : `${path}/${period}`;
+}
+
+export function porofessorUrl({
+  platform,
+  gameName,
+  tagLine,
+}: AccountIdentity) {
+  const region = graphRegions.get(platform);
+  const id = riotIdPath(gameName, tagLine);
+  return region && id ? `https://porofessor.gg/ru/live/${region}/${id}` : null;
 }
 
 export function youtubeUrl(ours: string, opponent: string) {

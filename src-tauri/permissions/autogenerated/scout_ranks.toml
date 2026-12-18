@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-scout-ranks"
+description = "Enables the scout_ranks command without any pre-configured scope."
+commands.allow = ["scout_ranks"]
+
+[[permission]]
+identifier = "deny-scout-ranks"
+description = "Denies the scout_ranks command without any pre-configured scope."
+commands.deny = ["scout_ranks"]

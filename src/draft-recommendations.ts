@@ -7,6 +7,7 @@ import {
   type Trait,
 } from "./draft-data";
 import type { DraftState, Position } from "./game";
+import type { PairStat, Rated, TeamStat } from "./meta";
 
 export type DraftFocus = "both" | "counter" | "synergy";
 
@@ -19,10 +20,16 @@ export interface DraftOption {
   champion: Champion;
   counter?: Evidence;
   synergy?: Evidence;
+  meta?: Rated;
+  matchup?: PairStat;
+  links?: { ally: Champion; stat?: PairStat; evidence?: Evidence }[];
   inPool: boolean;
 }
 
 interface DraftQuery {
+  meta?: Rated[];
+  matchups?: PairStat[];
+  team?: TeamStat[];
   champions: Champion[];
   role: Position;
   opponent?: Champion;
@@ -172,6 +179,9 @@ function synergyEvidence(pick: string, ally: string): Evidence | undefined {
 }
 
 export function draftOptions({
+  meta = [],
+  matchups = [],
+  team,
   champions,
   role,
   opponent,
@@ -181,6 +191,9 @@ export function draftOptions({
   pool,
   poolOnly,
 }: DraftQuery): DraftOption[] {
+  const partners = team ?? (ally ? [{ ally, rows: [] }] : []);
+  const general = !opponent && !partners.length;
+  const ratings = new Map(meta.map((r) => [r.champion.key, r]));
   const picked = live?.duplicatePicks
     ? []
     : [
@@ -190,14 +203,18 @@ export function draftOptions({
   const unavailable = new Set([
     ...(live?.banned ?? []),
     ...picked,
-    ...(ally ? [ally.key] : []),
+    ...partners.map((p) => p.ally.key),
   ]);
   const pickable = live?.pickable?.length ? new Set(live.pickable) : null;
   const result: DraftOption[] = [];
   for (const champion of champions) {
+    const rating = ratings.get(champion.key);
+    const matchup = matchups.find((m) => m.id === champion.key);
     const inPool = pool.has(champion.id);
     if (
-      !draftProfiles[champion.id]?.[0].includes(role) ||
+      (!rating &&
+        !matchup &&
+        !draftProfiles[champion.id]?.[0].includes(role)) ||
       unavailable.has(champion.key) ||
       champion.key === opponent?.key ||
       (pickable &&
@@ -210,22 +227,57 @@ export function draftOptions({
     const counter = opponent
       ? counterEvidence(champion.id, opponent.id)
       : undefined;
-    const synergy = ally ? synergyEvidence(champion.id, ally.id) : undefined;
+    const links = partners
+      .map(({ ally, rows }) => ({
+        ally,
+        stat: rows.find((row) => row.id === champion.key),
+        evidence: synergyEvidence(champion.id, ally.id),
+      }))
+      .filter((link) => link.stat || link.evidence);
+    const countersEnemy = counter || (matchup && matchup.rate > 0.5);
+    const helpsTeam = links.some(
+      (link) => link.evidence || (link.stat && link.stat.rate > 0.5),
+    );
     if (
-      (focus === "counter" && !counter) ||
-      (focus === "synergy" && !synergy) ||
-      (focus === "both" && !counter && !synergy)
-    ) {
+      general
+        ? !rating
+        : (focus === "counter" && !countersEnemy) ||
+          (focus === "synergy" && !helpsTeam) ||
+          (focus === "both" && !countersEnemy && !helpsTeam)
+    )
       continue;
-    }
-    result.push({ champion, counter, synergy, inPool });
+    result.push({
+      champion,
+      counter,
+      synergy: links[0]?.evidence,
+      inPool,
+      links,
+      meta: rating,
+      matchup,
+    });
   }
-  const score = ({ counter, synergy }: DraftOption) => {
-    const against = counter?.strength ?? 0;
-    const together = synergy?.strength ?? 0;
-    if (focus === "counter") return 3 * against + together;
-    if (focus === "synergy") return against + 3 * together;
-    return against + together + (counter && synergy ? 3 : 0);
+  const bonus = (stat?: PairStat) =>
+    stat
+      ? (Math.max(-6, Math.min(6, (stat.rate - 0.5) * 100)) * stat.games) /
+        (stat.games + 300)
+      : 0;
+  const score = ({ counter, links, matchup, meta }: DraftOption) => {
+    if (general) return -(meta?.rank ?? 999);
+    const against = (counter?.strength ?? 0) + bonus(matchup);
+    const together =
+      (links ?? []).reduce(
+        (sum, link) =>
+          sum +
+          ((link.evidence?.strength ?? 0) + bonus(link.stat)) *
+            (link.ally.key === ally?.key && partners.length > 1 ? 2 : 1),
+        0,
+      ) / Math.sqrt(Math.max(1, partners.length));
+    const baseline = meta ? (6 - meta.tier) * 0.25 : 0;
+    if (focus === "counter") return 3 * against + together + baseline;
+    if (focus === "synergy") return against + 3 * together + baseline;
+    return (
+      against + together + (against > 0 && together > 0 ? 3 : 0) + baseline
+    );
   };
   return result.sort(
     (a, b) =>

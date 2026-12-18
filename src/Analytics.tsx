@@ -1,18 +1,22 @@
-import { useState, type MouseEventHandler } from "react";
+import {
+  useLayoutEffect,
+  useRef,
+  useState,
+  type MouseEventHandler,
+  type ReactNode,
+} from "react";
 import {
   ArrowUpRight,
+  Award,
   ChevronDown,
   CircleHelp,
   Clock3,
   Crosshair,
   ExternalLink,
-  Gem,
-  Layers3,
   Play,
   Shield,
   Swords,
-  Target,
-  TrendingUp,
+  UsersRound,
 } from "lucide-react";
 import {
   championFor,
@@ -21,30 +25,54 @@ import {
   type Catalog,
   type Champion,
 } from "./catalog";
-import { demoMatchup } from "./demo";
 import {
   normalizeRole,
-  percentage,
+  issueText,
   profileUrl,
   roles,
   tiers,
   youtubeUrl,
   type Match,
   type Player,
-  type Stats,
+  type PlayerPerformance,
+  type PostGame,
+  scoutQueue,
+  percentage,
+  type Issue,
+  type Rank,
+  type ScoutHistory,
+  type ScoutRank,
 } from "./game";
+import {
+  premades,
+  rateTone,
+  teamSummary,
+  scoutSummary,
+  type ScoutSummary,
+  type Pair,
+  type Flag,
+} from "./scouting";
+import "./Lineups.css";
+import { OpggGuide, opggError } from "./OpggGuide";
 
 export type LinkHandler = MouseEventHandler<HTMLAnchorElement>;
 
 interface AnalyticsProps {
   game: Match;
-  stats: Record<string, Stats>;
-  loading: boolean;
+  ranks?: Record<string, ScoutRank>;
+  histories: Record<string, ScoutHistory | undefined>;
+  rankIssue?: Issue;
+  onRetry: () => void;
+  historyEnabled: boolean;
+  opgg: boolean;
+  onEnableOpgg: () => void;
   catalog: Catalog;
   platform: string;
   demo: boolean;
   onLink: LinkHandler;
-  initialOpponent?: number;
+  loading: boolean;
+  onSettings: () => void;
+  reference?: ReactNode;
 }
 
 export function Portrait({
@@ -71,193 +99,518 @@ export function Portrait({
   );
 }
 
-function Team({
-  players,
-  stats,
-  loading,
+function MatchItems({
+  items,
+  catalog,
+  demo,
+}: {
+  items: number[];
+  catalog: Catalog;
+  demo: boolean;
+}) {
+  if (!items.length) return null;
+  return (
+    <div className="match-items" role="group" aria-label="Предметы">
+      {items.map((item, index) => {
+        const name = catalog.items[item] ?? `Предмет ${item}`;
+        return (
+          <img
+            key={`${item}-${index}`}
+            src={gameImage(catalog.patch, "item", `${item}.png`, demo)}
+            alt={name}
+            title={name}
+            width={24}
+            height={24}
+          />
+        );
+      })}
+    </div>
+  );
+}
+
+function Score({ performance }: { performance: PlayerPerformance }) {
+  const { kda, cs } = performance;
+  return (
+    <>
+      {kda && (
+        <div>
+          <dt title="Убийства / смерти / содействия">K/D/A</dt>
+          <dd>
+            {kda.kills} / {kda.deaths} / {kda.assists}
+          </dd>
+        </div>
+      )}
+      {cs != null && (
+        <div>
+          <dt title="Убитые миньоны и нейтральные монстры">Фарм</dt>
+          <dd>{cs} CS</dd>
+        </div>
+      )}
+    </>
+  );
+}
+
+const roleOrder = Object.keys(roles);
+
+function roleIndex(role: string) {
+  const position = normalizeRole(role);
+  return position ? roleOrder.indexOf(position) : roleOrder.length;
+}
+
+function Ranked({ rank, message }: { rank?: Rank | null; message: string }) {
+  if (!rank) return <div className="scout-rank muted">{message}</div>;
+  const total = rank.wins + rank.losses;
+  const rate = percentage(rank.wins, total);
+  const tone = total >= 20 ? rateTone(rank.wins, total) : "neutral";
+  return (
+    <div className={`scout-rank numeric ${tone}`}>
+      {Object.prototype.hasOwnProperty.call(tiers, rank.tier) && (
+        <img
+          src={`/ranks/${rank.tier.toLowerCase()}.webp`}
+          width={46}
+          height={46}
+          alt=""
+        />
+      )}
+      <div>
+        <div className="scout-rank-line">
+          <strong>
+            {[tiers[rank.tier] ?? rank.tier, rank.division]
+              .filter(Boolean)
+              .join(" ")}
+          </strong>
+          <b title="Винрейт в рейтинговой очереди">{rate}</b>
+        </div>
+        <span className="rate-track" aria-hidden="true">
+          <span style={{ width: total ? rate : "0%" }} />
+        </span>
+        <div className="scout-rank-line">
+          <span>{rank.lp} LP</span>
+          <span>
+            {rank.wins} В / {rank.losses} П
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Comparison({
+  allies,
+  enemies,
+  ranksOnly,
+}: {
+  allies: ScoutSummary[];
+  enemies: ScoutSummary[];
+  ranksOnly: boolean;
+}) {
+  const first = teamSummary(allies);
+  const second = teamSummary(enemies);
+  const rows = [
+    ["rated", "Винрейт", "Средний винрейт игроков с рангом в очереди"],
+    ["recent", "Форма", "Доля побед по загруженным историям игроков"],
+    ["suspected", "Смурфы?", "Игроки с косвенными признаками смурфа"],
+    ["unusual", "Вне роли", "Игроки на непривычной позиции"],
+    ["otp", "OTP", "Игроки, которые часто выбирают одного чемпиона"],
+  ] as const;
+  return (
+    <dl className="scout-comparison" aria-label="Сравнение команд">
+      {(ranksOnly ? rows.slice(0, 1) : rows).map(([key, label, meaning]) => (
+        <div
+          key={key}
+          title={`${meaning}.\nСоюзники. ${first.coverage}\nСоперники. ${second.coverage}`}
+        >
+          <dt>{label}</dt>
+          <dd>
+            <span
+              className={
+                first.partial && key !== "rated" ? "incomplete" : undefined
+              }
+              aria-label={`Союзники · ${first[key]}`}
+            >
+              {first[key]}
+            </span>
+            <span
+              className={
+                second.partial && key !== "rated" ? "incomplete" : undefined
+              }
+              aria-label={`Соперники · ${second[key]}`}
+            >
+              {second[key]}
+            </span>
+          </dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+function Flags({ flags }: { flags: Flag[] }) {
+  const list = useRef<HTMLDivElement>(null);
+  const [cutoff, setCutoff] = useState(Infinity);
+  const labels = flags.map((flag) => flag.label).join("|");
+  useLayoutEffect(() => {
+    const node = list.current;
+    if (!node || typeof ResizeObserver === "undefined") return;
+    const measure = () => {
+      const chips = Array.from(node.children) as HTMLElement[];
+      const firstHidden = chips.findIndex(
+        (chip) => chip.offsetTop >= node.clientHeight,
+      );
+      setCutoff(firstHidden < 0 ? Infinity : firstHidden);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [labels]);
+  const extra = flags.slice(cutoff);
+  return (
+    <div className="scout-flags">
+      <div ref={list} className="scout-chips">
+        {flags.map(({ label, tone, detail }) => (
+          <span key={label} className={tone} title={detail}>
+            {label}
+          </span>
+        ))}
+      </div>
+      {!!extra.length && (
+        <b title={extra.map((f) => `${f.label} · ${f.detail}`).join("\n")}>
+          +{extra.length}
+        </b>
+      )}
+    </div>
+  );
+}
+
+function signed(value: number, precision = 0) {
+  return value.toLocaleString("ru-RU", {
+    signDisplay: "exceptZero",
+    maximumFractionDigits: precision,
+  });
+}
+
+function PlayerCard({
+  player,
+  summary,
+  pairs,
+  rival,
+  result,
+  history,
+  ready,
   catalog,
   platform,
   demo,
   onLink,
-  allied,
-}: Omit<AnalyticsProps, "game"> & { players: Player[]; allied: boolean }) {
+  historyEnabled,
+  opgg,
+  loading,
+}: Pick<
+  AnalyticsProps,
+  | "catalog"
+  | "platform"
+  | "demo"
+  | "onLink"
+  | "historyEnabled"
+  | "loading"
+  | "opgg"
+> & {
+  player: Player;
+  summary: ScoutSummary;
+  pairs?: Pair[];
+  rival: boolean;
+  result?: ScoutRank;
+  history?: ScoutHistory;
+  ready: boolean;
+}) {
+  const champion = championFor(catalog, player);
+  const role = normalizeRole(player.role);
+  const identified = ready && Boolean(player.gameName && player.tagLine);
+  const riotId = player.gameName + "#" + player.tagLine;
+  const url = identified
+    ? profileUrl(platform, player.gameName, player.tagLine)
+    : null;
+  const rank = result?.rank;
+  const matches = history?.matches ?? [];
+  const {
+    level,
+    mastery,
+    picks,
+    wins,
+    kda,
+    positions,
+    onRole,
+    recentWins,
+    goldDiff,
+    goldSamples,
+    visionDiff,
+    flags,
+    vision,
+    participation,
+  } = summary;
+  const standout =
+    (rank &&
+      rank.wins + rank.losses >= 20 &&
+      rank.wins / (rank.wins + rank.losses) >= 0.6) ||
+    (matches.length === 10 && !history?.issue && recentWins >= 8);
+  const classes = [
+    "scout-card",
+    player.isMe && "scout-self",
+    rival && "scout-rival",
+    summary.suspected ? "scout-suspect" : standout && "scout-standout",
+  ]
+    .filter(Boolean)
+    .join(" ");
+  const issue = result?.issue ?? history?.issue;
+  let rankMessage = "—";
+  if (identified && (historyEnabled || opgg)) {
+    if (result?.issue || (!result && !loading)) rankMessage = "Ранг недоступен";
+    else rankMessage = result ? "Без ранга" : "Загрузка ранга…";
+  }
+  let status = "Нет недавних игр";
+  if (!ready) status = "Ждём начала игры";
+  else if (!identified) status = "Профиль скрыт";
+  else if (opgg) status = "OP.GG · только ранг";
+  else if (!historyEnabled) status = "История требует ключ Riot API";
+  else if (issue || (!history && !loading)) status = "История недоступна";
+  else if (loading && (!history || history.more)) status = "Загружаем историю…";
+
   return (
-    <section className={`team-card ${allied ? "allied" : "enemy"}`}>
-      <div className="team-heading">
-        <span className="team-symbol">
-          {allied ? <Shield size={17} /> : <Swords size={17} />}
-        </span>
-        <h3>{allied ? "Союзники" : "Противники"}</h3>
-        <span className="team-count">{players.length} игроков</span>
+    <li className={classes}>
+      <div className="scout-id">
+        {url ? (
+          <a
+            href={url}
+            target="_blank"
+            rel="noreferrer"
+            onClick={onLink}
+            title={riotId}
+            aria-label={riotId + " · LeagueOfGraphs"}
+          >
+            <span>
+              {player.gameName}
+              <span className="scout-tag">#{player.tagLine}</span>
+            </span>
+            <ArrowUpRight size={12} />
+          </a>
+        ) : (
+          <strong>
+            {identified ? riotId : ready ? "Игрок скрыт" : "Ожидаем состав"}
+          </strong>
+        )}
+        {player.isMe && <b>Вы</b>}
+        {rival && (
+          <Crosshair
+            size={16}
+            className="rival-icon"
+            aria-label="Ваш соперник на позиции"
+          />
+        )}
+        {pairs?.length ? (
+          <span
+            className={`scout-pair pair-${pairs[0].number % 5}`}
+            title={pairs
+              .map(
+                (pair) =>
+                  `Возможная связка №${pair.number} с ${pair.partner} · совместных игр — ${pair.games}`,
+              )
+              .join("\n")}
+          >
+            <UsersRound size={14} />
+            {pairs.map((p) => (
+              <span key={p.number} className={`pair-${p.number % 5}`}>
+                {p.number}
+              </span>
+            ))}
+          </span>
+        ) : null}
+        {level && (
+          <span
+            className="scout-level"
+            title="Уровень аккаунта в последней игре"
+          >
+            Ур. {level}
+          </span>
+        )}
       </div>
-      {players.length ? (
-        <table className="roster">
-          <thead>
-            <tr>
-              <th scope="col">Игрок</th>
-              <th scope="col" title="Ранг Solo/Duo">
-                Ранг
-              </th>
-              <th scope="col" title="Доля побед в Solo/Duo">
-                WR
-              </th>
-              <th
-                scope="col"
-                className="kda-col"
-                title="KDA по последним матчам"
+      <div className="scout-champion">
+        <div className="scout-avatar">
+          <Portrait champion={champion} catalog={catalog} demo={demo} />
+          {mastery && (
+            <span
+              className="scout-mastery"
+              title={`Мастерство ${mastery.level} · ${mastery.points.toLocaleString("ru-RU")} очков`}
+              aria-label={`Мастерство ${mastery.level}`}
+            >
+              <Award size={14} />
+              {mastery.level}
+            </span>
+          )}
+        </div>
+        <div
+          className={`scout-pick ${picks < 3 ? "small-sample" : picks < 6 ? "medium-sample" : ""}`}
+        >
+          <div className="scout-pick-title">
+            <strong>{champion?.name ?? "Чемпион неизвестен"}</strong>
+            <span>{role ? roles[role] : "Роль неизвестна"}</span>
+          </div>
+          {kda ? (
+            <>
+              <p
+                className="scout-pick-rate"
+                title="Винрейт на чемпионе среди последних игр"
               >
-                KDA
-              </th>
-              <th scope="col">Форма</th>
-            </tr>
-          </thead>
-          <tbody>
-            {players.map((player) => {
-              const champion = championFor(catalog, player);
-              const url = profileUrl(platform, player.gameName, player.tagLine);
-              const role = normalizeRole(player.role);
-              const rank = stats[player.slot]?.rank;
-              const history = stats[player.slot]?.matches.slice(0, 5) ?? [];
-              const totals = history.reduce(
-                (sum, game) => [
-                  sum[0] + game.kills + game.assists,
-                  sum[1] + game.deaths,
-                ],
-                [0, 0],
-              );
-              const wr = rank
-                ? percentage(rank.wins, rank.wins + rank.losses)
-                : "—";
+                <b className={rateTone(wins, picks)}>
+                  {percentage(wins, picks)}
+                </b>{" "}
+                · {wins} В / {picks - wins} П
+              </p>
+              <p
+                className="scout-kda"
+                title={`Средние убийства, смерти и содействия на чемпионе. Игр — ${picks}`}
+              >
+                <span>Ср. KDA</span> <b>{kda[0]}</b> / <b>{kda[1]}</b> /{" "}
+                <b>{kda[2]}</b>
+              </p>
+            </>
+          ) : (
+            <p>{matches.length ? "Нет игр на пике в выборке" : "—"}</p>
+          )}
+        </div>
+      </div>
+      <Ranked rank={rank} message={rankMessage} />
+      {matches.length ? (
+        <div className="scout-form numeric">
+          <p>
+            Винрейт за {matches.length}{" "}
+            {matches.length === 1
+              ? "игру"
+              : matches.length < 5
+                ? "игры"
+                : "игр"}
+            <strong className={rateTone(recentWins, matches.length)}>
+              {percentage(recentWins, matches.length)}
+            </strong>
+          </p>
+          <div
+            className="scout-results"
+            role="group"
+            aria-label="Последние игры, начиная с новой"
+          >
+            {matches.map((match) => {
+              const pick = championFor(catalog, match);
+              const label = [pick?.name, match.win ? "Победа" : "Поражение"]
+                .filter(Boolean)
+                .join(" · ");
               return (
-                <tr
-                  key={player.slot}
-                  className={player.isMe ? "my-row" : undefined}
+                <span
+                  key={match.id}
+                  className={match.win ? "win" : "loss"}
+                  title={label}
+                  aria-label={label}
                 >
-                  <td>
-                    <div className="player">
-                      <Portrait
-                        champion={champion}
-                        catalog={catalog}
-                        demo={demo}
-                      />
-                      <div className="player-copy">
-                        <div className="player-id">
-                          {url ? (
-                            <a
-                              href={url}
-                              target="_blank"
-                              rel="noreferrer"
-                              onClick={onLink}
-                              aria-label={`${player.gameName}#${player.tagLine} · LeagueOfGraphs`}
-                            >
-                              <span>{player.gameName}</span>
-                              <span className="tag">#{player.tagLine}</span>
-                              <ArrowUpRight size={11} aria-hidden="true" />
-                            </a>
-                          ) : (
-                            <span>{player.gameName || "Игрок"}</span>
-                          )}
-                          {player.isMe && <span className="you">ВЫ</span>}
-                        </div>
-                        <div className="player-sub">
-                          {champion?.name ?? "Чемпион скрыт"}
-                          {role ? ` · ${roles[role]}` : ""}
-                        </div>
-                      </div>
-                    </div>
-                  </td>
-                  <td>
-                    {rank ? (
-                      <span
-                        className="rank"
-                        title={`${tiers[rank.tier] ?? rank.tier} ${rank.division} · ${rank.lp} LP`}
-                      >
-                        <Gem
-                          className={`tier-${rank.tier.toLowerCase()}`}
-                          size={13}
-                        />
-                        <span>
-                          {tiers[rank.tier] ?? rank.tier} {rank.division}
-                        </span>
-                      </span>
-                    ) : (
-                      <span className="muted">
-                        {loading && !stats[player.slot] ? "…" : "—"}
-                      </span>
-                    )}
-                  </td>
-                  <td
-                    className={
-                      rank && rank.wins > rank.losses
-                        ? "positive numeric"
-                        : "numeric"
-                    }
-                  >
-                    {wr}
-                  </td>
-                  <td className="kda-col numeric">
-                    {history.length
-                      ? (totals[0] / Math.max(1, totals[1])).toFixed(1)
-                      : "—"}
-                  </td>
-                  <td className="form-cell">
-                    {history.length ? (
-                      <div
-                        className="form-dots"
-                        aria-label={`Последние игры: ${history.map((game) => (game.win ? "победа" : "поражение")).join(", ")}`}
-                      >
-                        {history.map((game, index) => (
-                          <span
-                            key={index}
-                            className={game.win ? "win" : "loss"}
-                            title={game.win ? "Победа" : "Поражение"}
-                          />
-                        ))}
-                      </div>
-                    ) : (
-                      <span className="muted">—</span>
-                    )}
-                  </td>
-                </tr>
+                  <Portrait champion={pick} catalog={catalog} demo={demo} />
+                </span>
               );
             })}
-          </tbody>
-        </table>
+          </div>
+          <p title={positions.detail || "В истории нет известных ролей"}>
+            {positions.main
+              ? positions.main === role
+                ? "Основная роль"
+                : "Обычно"
+              : "На позиции"}
+            <strong>
+              {positions.main
+                ? `${roles[positions.main]} ${positions.frequency}`
+                : role && positions.known
+                  ? `${onRole} из ${positions.known}`
+                  : "—"}
+            </strong>
+          </p>
+          {role === "UTILITY" ? (
+            <p title="Средняя разница со счётом обзора поддержки противника за минуту">
+              Разница обзора/мин{" "}
+              <strong>
+                {visionDiff != null ? signed(visionDiff, 2) : "—"}
+              </strong>
+            </p>
+          ) : (
+            <p
+              title={`Средняя разница золота к концу игры с соперником на той же позиции. Сравнений — ${goldSamples}`}
+            >
+              Разница золота{" "}
+              <strong
+                className={
+                  goldSamples < 3
+                    ? "muted"
+                    : goldDiff && goldDiff > 0
+                      ? "positive"
+                      : goldDiff && goldDiff < 0
+                        ? "scout-loss"
+                        : ""
+                }
+              >
+                {goldDiff != null ? signed(goldDiff) : "—"}
+              </strong>
+            </p>
+          )}
+          {role === "UTILITY" && vision !== undefined ? (
+            <p title="Средний счёт обзора за минуту в играх на поддержке">
+              Обзор в минуту{" "}
+              <strong>
+                {vision.toLocaleString("ru-RU", { maximumFractionDigits: 2 })}
+              </strong>
+            </p>
+          ) : (
+            participation !== undefined && (
+              <p title="Средняя доля убийств команды с участием игрока на этом чемпионе">
+                Участие в убийствах{" "}
+                <strong>{percentage(participation, 1)}</strong>
+              </p>
+            )
+          )}
+        </div>
       ) : (
-        <p className="empty-team">Клиент ещё не передал состав команды.</p>
+        <p className="scout-empty">{status}</p>
       )}
-    </section>
+      <Flags
+        flags={
+          issue && matches.length
+            ? [
+                {
+                  label: "Часть игр недоступна",
+                  detail: issueText[issue],
+                  tone: "attention",
+                },
+                ...flags,
+              ]
+            : flags
+        }
+      />
+    </li>
   );
 }
 
 function Matchup({
   game,
-  stats,
   catalog,
   demo,
   onLink,
-  loading,
-  initialOpponent,
-}: Omit<AnalyticsProps, "platform">) {
+}: Pick<AnalyticsProps, "game" | "catalog" | "demo" | "onLink">) {
   const me = game.players.find((p) => p.isMe);
   const opponents = game.players.filter(
     (p) => p.team !== me?.team && Boolean(p.champion || p.championId),
   );
   const myRole = normalizeRole(me?.role ?? "");
-  const inferred = opponents.find(
+  const sameRole = opponents.filter(
     (p) => myRole && normalizeRole(p.role) === myRole,
   );
-  const fromDraft =
-    me && initialOpponent !== undefined
-      ? opponents.find(
-          (player) => championFor(catalog, player)?.key === initialOpponent,
-        )
-      : undefined;
+  const inferred = sameRole.length === 1 ? sameRole[0] : undefined;
   const [selection, setSelection] = useState({ gameId: "", slot: "" });
   const opponent =
     (selection.gameId === game.id &&
       opponents.find((p) => p.slot === selection.slot)) ||
-    fromDraft ||
     inferred;
   const ours = championFor(catalog, me);
   const theirs = championFor(catalog, opponent || undefined);
@@ -266,39 +619,6 @@ function Matchup({
     loading: spellsLoading,
     offline,
   } = useSpells(catalog.patch, theirs?.id ?? "", demo);
-  const ownGames = me ? (stats[me.slot]?.matches ?? []) : [];
-  const sameChamp = ownGames.filter(
-    (record) =>
-      record.champion === ours?.id &&
-      record.role &&
-      (!myRole || record.role === myRole),
-  );
-  const direct = sameChamp.filter(
-    (record) => record.laneOpponent === theirs?.id,
-  );
-  const wins = direct.filter((record) => record.win).length;
-  const exactBuild = direct.some(
-    (record) => record.win && record.items.some((item) => catalog.items[item]),
-  );
-  const counts = new Map<number, number>();
-  for (const record of exactBuild ? direct : sameChamp) {
-    if (record.win) {
-      for (const item of new Set(record.items)) {
-        if (catalog.items[item]) counts.set(item, (counts.get(item) ?? 0) + 1);
-      }
-    }
-  }
-  const ratedDemo = demo && theirs?.id === "Renekton";
-  const items =
-    demo && theirs
-      ? demoMatchup.build
-      : [...counts]
-          .sort((a, b) => b[1] - a[1])
-          .slice(0, 5)
-          .map(([item]) => item);
-  const rate = ratedDemo
-    ? percentage(demoMatchup.wins, demoMatchup.games)
-    : percentage(wins, direct.length);
   const youtube = ours && theirs ? youtubeUrl(ours.id, theirs.id) : null;
   return (
     <section className="matchup">
@@ -386,64 +706,16 @@ function Matchup({
               </a>
             )}
           </div>
-          <div className="matchup-metrics">
-            <div className="panel metric">
-              <div className="panel-label">
-                <TrendingUp size={17} /> ВИНРЕЙТ МАТЧАПА
-              </div>
-              <strong className={rate === "—" ? "" : "positive"}>{rate}</strong>
-              <p>
-                {ratedDemo
-                  ? "1 324 игры · демо-выборка"
-                  : direct.length
-                    ? `${wins} из ${direct.length} · ваша недавняя история`
-                    : loading
-                      ? "Загружаем историю…"
-                      : "Нет игр с этим соперником в выборке."}
-              </p>
-            </div>
-            <div className="panel build">
-              <div className="panel-label">
-                <Layers3 size={17} /> РЕКОМЕНДУЕМЫЙ БИЛД
-              </div>
-              {items.length ? (
-                <>
-                  <div className="item-list">
-                    {items.map((item) => (
-                      <span
-                        className="item"
-                        key={item}
-                        title={catalog.items[item]}
-                      >
-                        <img
-                          src={gameImage(
-                            catalog.patch,
-                            "item",
-                            `${item}.png`,
-                            demo,
-                          )}
-                          alt={catalog.items[item]}
-                        />
-                      </span>
-                    ))}
-                  </div>
-                  <p>
-                    {demo
-                      ? "Пример сборки"
-                      : exactBuild
-                        ? "Частые предметы из ваших побед в этом матчапе"
-                        : "Частые предметы из ваших побед на чемпионе"}
-                  </p>
-                </>
-              ) : (
-                <p>
-                  {loading
-                    ? "Загружаем историю…"
-                    : "Для рекомендации нужны победы на этом чемпионе."}
-                </p>
-              )}
-            </div>
-          </div>
+          <OpggGuide
+            enemies={opponents.flatMap(
+              (player) => championFor(catalog, player) ?? [],
+            )}
+            demo={demo}
+            ours={ours}
+            theirs={theirs}
+            role={myRole}
+            patch={catalog.patch}
+          />
           <div className="panel abilities">
             <div className="abilities-heading">
               <h3>Способности · {theirs.name}</h3>
@@ -502,59 +774,280 @@ function Matchup({
   );
 }
 
-export default function Analytics(props: AnalyticsProps) {
-  const { game, catalog, demo, loading } = props;
-  const me = game.players.find((p) => p.isMe);
-  const champion = championFor(catalog, me);
-  const alliedTeam = me?.team ?? game.players[0]?.team;
+function clock(seconds: number) {
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+export function MatchReport({
+  result,
+  catalog,
+}: {
+  result: PostGame | null;
+  catalog: Catalog;
+}) {
+  const champion = catalog.champions.find(
+    (entry) => entry.key === result?.championId,
+  );
+  const outcome = result?.invalid
+    ? "Результат не засчитан"
+    : result?.win === true
+      ? "Победа"
+      : result?.win === false
+        ? "Поражение"
+        : "Матч завершён";
   return (
     <>
-      <header className="match-hero">
-        {champion && (
-          <img
-            src={gameImage(catalog.patch, "splash", champion.id, demo)}
-            alt=""
-          />
-        )}
-        <div className="hero-copy">
-          <div className="eyebrow">
-            <span className="status-dot" />{" "}
-            {demo ? "ДЕМОНСТРАЦИОННЫЙ МАТЧ" : "МАТЧ ОБНАРУЖЕН"}
+      <header className="page-heading">
+        <h1>Итоги матча</h1>
+      </header>
+      {result ? (
+        <section className="panel match-report" aria-label="Ваш результат">
+          <div className="match-report-heading">
+            <Portrait champion={champion} catalog={catalog} demo={false} />
+            <div>
+              <h2
+                className={
+                  result.win && !result.invalid ? "positive" : undefined
+                }
+              >
+                {outcome}
+              </h2>
+              {champion && <p>{champion.name}</p>}
+            </div>
           </div>
-          <h1>Аналитика матча</h1>
+          <dl className="match-scores numeric">
+            <Score performance={result.performance} />
+            {result.durationSeconds != null && (
+              <div>
+                <dt>Время игры</dt>
+                <dd>{clock(result.durationSeconds)}</dd>
+              </div>
+            )}
+            {result.lpDelta != null && (
+              <div>
+                <dt>Ранг</dt>
+                <dd>
+                  {result.lpDelta > 0 ? "+" : ""}
+                  {result.lpDelta} LP
+                </dd>
+              </div>
+            )}
+            {result.gold != null && (
+              <div>
+                <dt>Золото</dt>
+                <dd>{result.gold.toLocaleString("ru-RU")}</dd>
+              </div>
+            )}
+            {result.damage != null && (
+              <div>
+                <dt>Урон по чемпионам</dt>
+                <dd>{result.damage.toLocaleString("ru-RU")}</dd>
+              </div>
+            )}
+          </dl>
+          <MatchItems
+            items={result.performance.items}
+            catalog={catalog}
+            demo={false}
+          />
+        </section>
+      ) : (
+        <p className="notice" role="status">
+          Ждём послематчевую статистику от клиента League…
+        </p>
+      )}
+    </>
+  );
+}
+
+export default function Analytics(props: AnalyticsProps) {
+  const {
+    game,
+    demo,
+    reference,
+    ranks,
+    histories,
+    historyEnabled,
+    opgg,
+    onEnableOpgg,
+    rankIssue,
+    onSettings,
+    onRetry,
+    loading,
+  } = props;
+  const [showMatchup, setShowMatchup] = useState(false);
+  const me = game.players.find((p) => p.isMe);
+  const players = me
+    ? [...game.players].sort((a, b) => roleIndex(a.role) - roleIndex(b.role))
+    : [];
+  const teams = [
+    {
+      name: "Союзники",
+      icon: Shield,
+      side: "allies",
+      players: players.filter((player) => player.team === me?.team),
+    },
+    {
+      name: "Соперники",
+      icon: Swords,
+      side: "enemies",
+      players: players.filter((player) => player.team !== me?.team),
+    },
+  ];
+  const myRole = normalizeRole(me?.role ?? "");
+  const rivals = teams[1].players.filter(
+    (player) => myRole && normalizeRole(player.role) === myRole,
+  );
+  const pairs = premades(players, histories);
+  const summaries = Object.fromEntries(
+    players.map((p) => [
+      p.slot,
+      scoutSummary(
+        championFor(props.catalog, p),
+        normalizeRole(p.role),
+        ranks?.[p.slot]?.rank,
+        histories[p.slot],
+      ),
+    ]),
+  );
+  const queue = scoutQueue(game.queueId);
+  const issue =
+    !historyEnabled && !opgg
+      ? (rankIssue ?? "missingKey")
+      : (rankIssue ??
+        players
+          .map((p) => ranks?.[p.slot]?.issue ?? histories[p.slot]?.issue)
+          .find(Boolean));
+  const visible = players.filter((p) => p.gameName && p.tagLine);
+  const loaded = visible.filter((p) => histories[p.slot]).length;
+  return (
+    <section className="lineups" aria-label="Статистика команд">
+      <header className="scout-header">
+        <div>
+          <h1>Текущий матч</h1>
           <p>
-            {game.queue} <span> / </span> {game.map}
+            {demo && "Демонстрационный матч · "}
+            {game.queue} · {game.map}
+            {opgg && ` · Ранги OP.GG · ${queue}`}
           </p>
         </div>
-      </header>
-      <section className="lineups" aria-label="Составы команд">
-        <div className="section-heading">
-          <div className="section-title">
-            <Target size={20} />
-            <h2>Составы команд</h2>
-          </div>
-          <span className="section-note">
-            {loading
-              ? "Обновляем статистику…"
-              : demo
-                ? "ПРИМЕР СТАТИСТИКИ"
-                : "RIOT API · SOLO/DUO"}
+        {ranks && me && (
+          <Comparison
+            ranksOnly={opgg}
+            allies={teams[0].players.map((p) => summaries[p.slot])}
+            enemies={teams[1].players.map((p) => summaries[p.slot])}
+          />
+        )}
+        {loading && (
+          <span className="scout-progress" role="status">
+            {opgg
+              ? `Ранги OP.GG · ${Object.keys(ranks ?? {}).length} из ${visible.length}`
+              : !ranks
+                ? "Загрузка рангов…"
+                : loaded < visible.length
+                  ? `История · ${loaded} из ${visible.length}`
+                  : "Дополняем историю до 10 игр с учётом лимитов Riot…"}
           </span>
+        )}
+        {reference}
+      </header>
+      {issue && (
+        <div className="scout-notice" role="status">
+          {opgg ? opggError(issue) : <span>{issueText[issue]}</span>}
+          {issue === "missingKey" || issue === "invalidKey" ? (
+            <button className="text-button" type="button" onClick={onSettings}>
+              Настройки
+            </button>
+          ) : (
+            !loading && (
+              <button className="text-button" type="button" onClick={onRetry}>
+                Повторить
+              </button>
+            )
+          )}
         </div>
-        <div className="team-grid">
-          <Team
-            {...props}
-            players={game.players.filter((p) => p.team === alliedTeam)}
-            allied
-          />
-          <Team
-            {...props}
-            players={game.players.filter((p) => p.team !== alliedTeam)}
-            allied={false}
-          />
+      )}
+      {!opgg && (issue === "missingKey" || issue === "invalidKey") && (
+        <div className="scout-notice">
+          <span>
+            Для рангов без ключа Dozor будет отправлять в OP.GG регион и видимые
+            Riot ID в каждом матче.
+          </span>
+          <button type="button" className="text-button" onClick={onEnableOpgg}>
+            Включить ранги OP.GG
+          </button>
         </div>
-      </section>
-      <Matchup key={game.id} {...props} />
-    </>
+      )}
+      {me ? (
+        <div className="scout-teams">
+          {teams.map(({ name, icon: Icon, side, players }) => (
+            <section
+              key={side}
+              className={`scout-team ${side}`}
+              aria-label={name}
+            >
+              <div className="scout-heading">
+                <Icon size={17} />
+                <h2>{name}</h2>
+              </div>
+              {players.length ? (
+                <ul className="scout-list" aria-label={name}>
+                  {players.map((player) => (
+                    <PlayerCard
+                      key={player.slot}
+                      {...props}
+                      player={player}
+                      summary={summaries[player.slot]}
+                      pairs={pairs.get(player.slot)}
+                      rival={rivals.length === 1 && player === rivals[0]}
+                      ready={game.scoutingReady}
+                      result={ranks?.[player.slot]}
+                      history={histories[player.slot]}
+                    />
+                  ))}
+                </ul>
+              ) : (
+                <p className="notice">Ждём состав команды…</p>
+              )}
+            </section>
+          ))}
+        </div>
+      ) : (
+        <p className="notice" role="status">
+          Ждём составы команд от клиента League…
+        </p>
+      )}
+      {me && historyEnabled && (
+        <details className="scout-method">
+          <summary>Как читать статистику и метки</summary>
+          <p>
+            Смотрим до 10 последних игр {queue}. У портрета показаны мастерство,
+            винрейт и средний KDA на этом чемпионе. У эмблемы ранга — винрейт в
+            очереди. Результаты идут от новых к старым. Цвета в сводке
+            соответствуют командам. Пока идёт загрузка, сводка учитывает только
+            полученные данные. Звёздочка означает, что есть история лишь части
+            команды. Одинаковый номер у ников отмечает игроков, которые провели
+            минимум три игры в одной команде. Это предположение о совместной
+            игре. Наведите на метку или номер, чтобы увидеть подробности.
+          </p>
+          <p>
+            Метка «Возможный смурф» появляется при уровне аккаунта до 60
+            включительно, винрейте от 65% за 20 и более игр в очереди и
+            преимуществе в конце матча минимум в 70% сравнений. Сравниваем с
+            соперником на той же позиции хотя бы в 5 играх. Для поддержки берём
+            счёт обзора, для других ролей — золото. Это косвенная оценка.
+          </p>
+        </details>
+      )}
+      {me && teams[1].players.length > 0 && (
+        <details
+          className="scout-matchup"
+          onToggle={(event) => setShowMatchup(event.currentTarget.open)}
+        >
+          <summary>Способности и матчап на линии</summary>
+          {showMatchup && <Matchup key={game.id} {...props} />}
+        </details>
+      )}
+    </section>
   );
 }

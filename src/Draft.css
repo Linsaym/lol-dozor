@@ -185,6 +185,29 @@
   border-radius: 4px;
 }
 
+.draft-runes {
+  margin: 10px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+}
+
+.draft-runes summary {
+  cursor: pointer;
+  font-weight: 650;
+}
+
+.draft-runes p,
+.draft-runes ul {
+  margin-top: 6px;
+  color: var(--muted);
+}
+
+.draft-runes ul {
+  padding-left: 20px;
+}
+
 .draft-pool {
   display: flex;
   align-items: center;
@@ -229,6 +252,55 @@
 
 .draft-results {
   min-width: 0;
+}
+
+.draft-source,
+.draft-team,
+.draft-pair-rate,
+.draft-tier {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.55;
+  font-variant-numeric: tabular-nums;
+}
+.draft-tier,
+.draft-pair-rate {
+  color: var(--copper-light);
+}
+.draft-source {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 8px 0;
+}
+.draft-team {
+  margin: 0 0 10px;
+}
+.draft-bans {
+  padding: 12px;
+  margin: 0 0 12px;
+}
+.draft-bans > div {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+.draft-bans > div > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.draft-bans small {
+  display: block;
+  color: var(--muted);
+  font-size: 11px;
+}
+.draft-bans .portrait {
+  height: 32px;
+  width: 32px;
+  flex-shrink: 0;
 }
 
 .draft-results-header {
@@ -447,29 +519,6 @@
 .draft-dialog-footer {
   margin-top: 9px;
   font-size: 12px;
-}
-
-.compact .draft-header {
-  padding: 12px 16px;
-  margin-bottom: 10px;
-}
-
-.compact .draft-header h1 {
-  font-size: 28px;
-}
-
-.compact .draft-setup {
-  padding: 10px;
-}
-
-.compact .draft-target {
-  margin-top: 10px;
-  padding-top: 8px;
-}
-
-.compact .draft-option-header {
-  padding-block: 4px;
-  min-height: 42px;
 }
 
 @media (min-width: 851px) and (min-height: 650px) {

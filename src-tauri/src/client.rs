@@ -1,12 +1,22 @@
+mod post_game;
+mod preparation;
+mod profile;
+
+pub use preparation::{PreparationSettings, prepare_matches};
+pub use profile::{account_profile, owned_champions};
+
 use reqwest::{Client, Method, RequestBuilder, Url};
 use serde::Serialize;
 use serde_json::Value;
-use std::{collections::BTreeSet, env, fs, path::PathBuf, time::Duration};
-use tokio::sync::watch;
+use std::{collections::BTreeSet, env, fs, path::PathBuf};
+
+use post_game::PostGame;
 
 const GAMEFLOW_PHASE: &str = "/lol-gameflow/v1/gameflow-phase";
-const READY_CHECK: &str = "/lol-matchmaking/v1/ready-check";
-const READY_CHECK_ACCEPT: &str = "/lol-matchmaking/v1/ready-check/accept";
+const GAMEFLOW_SESSION: &str = "/lol-gameflow/v1/session";
+const CURRENT_SUMMONER: &str = "/lol-summoner/v1/current-summoner";
+const CHAMP_SELECT_SESSION: &str = "/lol-champ-select/v1/session";
+const PICKABLE_CHAMPIONS: &str = "/lol-champ-select/v1/pickable-champion-ids";
 
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -18,8 +28,54 @@ pub struct Player {
     pub game_name: String,
     pub tag_line: String,
     pub role: String,
-    pub level: Option<u64>,
     pub is_me: bool,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Kda {
+    kills: u64,
+    deaths: u64,
+    assists: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlayerPerformance {
+    kda: Option<Kda>,
+    cs: Option<u64>,
+    items: Vec<u64>,
+}
+
+#[derive(Clone, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountIdentity {
+    pub platform: String,
+    pub game_name: String,
+    pub tag_line: String,
+}
+
+impl AccountIdentity {
+    fn from_client(me: &Value, platform: String) -> Option<Self> {
+        let (game_name, tag_line) = riot_id(me);
+        if platform.is_empty()
+            || !crate::riot::valid_part(&game_name, 64)
+            || !crate::riot::valid_part(&tag_line, 32)
+        {
+            return None;
+        }
+        Some(Self {
+            platform,
+            game_name,
+            tag_line,
+        })
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        self.platform == other.platform
+            && self.game_name.to_lowercase() == other.game_name.to_lowercase()
+            && self.tag_line.to_lowercase() == other.tag_line.to_lowercase()
+    }
 }
 
 #[derive(Default, Serialize)]
@@ -29,9 +85,13 @@ pub struct Snapshot {
     phase: String,
     pub platform: String,
     account: String,
+    pub account_identity: Option<AccountIdentity>,
     pub game: Option<Game>,
     draft: Option<Draft>,
     draft_context: Option<u64>,
+    post_game: Option<PostGame>,
+    #[serde(skip)]
+    gameflow_game_id: Option<u64>,
     #[serde(skip)]
     draft_generation: u64,
 }
@@ -47,6 +107,15 @@ struct Draft {
     banned: BTreeSet<u64>,
     pickable: Option<BTreeSet<u64>>,
     duplicate_picks: bool,
+    runes: Option<RunePage>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RunePage {
+    name: String,
+    styles: Vec<String>,
+    perks: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -57,13 +126,26 @@ struct DraftAlly {
     locked: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Game {
     pub id: String,
     queue: String,
+    pub queue_id: Option<u64>,
     map: String,
+    pub scouting_ready: bool,
     pub players: Vec<Player>,
+}
+
+impl Game {
+    pub fn scout_players(&self) -> impl Iterator<Item = &Player> {
+        let ready = self.scouting_ready && self.players.iter().any(|player| player.is_me);
+        self.players.iter().filter(move |player| {
+            ready
+                && crate::riot::valid_part(&player.game_name, 64)
+                && crate::riot::valid_part(&player.tag_line, 32)
+        })
+    }
 }
 
 struct Lockfile {
@@ -121,7 +203,11 @@ fn lcu_request(client: &Client, lock: &Lockfile, method: Method, path: &str) -> 
 }
 
 async fn lcu(client: &Client, lock: &Lockfile, path: &str) -> Option<Value> {
-    lcu_request(client, lock, Method::GET, path)
+    request_json(lcu_request(client, lock, Method::GET, path)).await
+}
+
+async fn request_json(request: RequestBuilder) -> Option<Value> {
+    request
         .send()
         .await
         .ok()?
@@ -141,43 +227,41 @@ async fn current_lcu(client: &Client) -> Option<(Lockfile, Value)> {
     None
 }
 
-fn ready_check_pending(check: &Value) -> bool {
-    check["state"] == "InProgress" && check["playerResponse"] == "None"
-}
-
-pub async fn auto_accept_matches(client: Client, mut enabled: watch::Receiver<bool>) {
-    while enabled.wait_for(|enabled| *enabled).await.is_ok() {
-        if let Some((lock, phase)) = current_lcu(&client).await
-            && phase == "ReadyCheck"
-            && let Some(check) = lcu(&client, &lock, READY_CHECK).await
-            && ready_check_pending(&check)
-            && *enabled.borrow()
-        {
-            // Read the ready check again on the next poll, including after a failed POST.
-            let _ = lcu_request(&client, &lock, Method::POST, READY_CHECK_ACCEPT)
-                .send()
-                .await;
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-}
-
 pub fn string(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or_default().to_owned()
 }
 
-fn riot_id(value: &Value) -> (String, String) {
+pub(crate) fn riot_id(value: &Value) -> (String, String) {
     for key in ["riotId", "summonerName"] {
         if let Some((name, tag)) = value[key].as_str().and_then(|value| value.rsplit_once('#')) {
             return (name.to_owned(), tag.to_owned());
         }
     }
-    for (name, tag) in [("riotIdGameName", "riotIdTagLine"), ("gameName", "tagLine")] {
-        if !string(value, name).is_empty() {
-            return (string(value, name), string(value, tag));
-        }
+    if let Some(name) = value["riotIdGameName"].as_str().filter(|s| !s.is_empty()) {
+        let tag = value["riotIdTagLine"]
+            .as_str()
+            .or_else(|| value["riotIdTagline"].as_str())
+            .unwrap_or_default();
+        return (name.to_owned(), tag.to_owned());
+    }
+    if !string(value, "gameName").is_empty() {
+        return (string(value, "gameName"), string(value, "tagLine"));
     }
     (string(value, "summonerName"), String::new())
+}
+
+fn same_summoner(row: &Value, me: &Value) -> bool {
+    row["puuid"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map_or_else(
+            || {
+                ["summonerId", "accountId"]
+                    .into_iter()
+                    .any(|key| row[key].as_u64().is_some_and(|id| id > 0) && row[key] == me[key])
+            },
+            |id| me["puuid"] == id,
+        )
 }
 
 fn platform(value: &str) -> String {
@@ -211,10 +295,7 @@ fn session_players(session: &Value, me: &Value) -> Vec<Player> {
         if let Some(roster) = session["gameData"][field].as_array() {
             for (index, row) in roster.iter().enumerate() {
                 let (mut game_name, mut tag_line) = riot_id(row);
-                let puuid = string(row, "puuid");
-                let is_me = (!puuid.is_empty() && me["puuid"].as_str() == Some(&puuid))
-                    || (row["summonerId"].as_u64().is_some_and(|id| id != 0)
-                        && row["summonerId"] == me["summonerId"])
+                let is_me = same_summoner(row, me)
                     || (!tag_line.is_empty() && game_name == my_name && tag_line == my_tag);
                 if is_me && tag_line.is_empty() {
                     game_name.clone_from(&my_name);
@@ -247,6 +328,9 @@ fn live_players(live: &Value, session: &[Player], me: &Value) -> Vec<Player> {
         .enumerate()
         .map(|(i, row)| {
             let (mut game_name, mut tag_line) = riot_id(row);
+            if row["isBot"] == true {
+                tag_line.clear();
+            }
             let team = if row["team"] == "ORDER" { 100 } else { 200 };
             let raw = string(row, "rawChampionName");
             let champion = raw
@@ -286,15 +370,56 @@ fn live_players(live: &Value, session: &[Player], me: &Value) -> Vec<Player> {
                 } else {
                     role
                 },
-                level: row["level"].as_u64(),
                 is_me,
             }
         })
         .collect()
 }
 
+fn rune_page(page: &Value) -> Option<RunePage> {
+    let name = page["name"].as_str()?.trim();
+    let selected = page["selectedPerkIds"].as_array()?;
+    if name.is_empty() || selected.is_empty() {
+        return None;
+    }
+    let styles = ["primaryStyleName", "secondaryStyleName"]
+        .into_iter()
+        .map(|key| string(page, key))
+        .filter(|value| !value.is_empty())
+        .collect();
+    let perks = page["uiPerks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|perk| selected.contains(&perk["id"]))
+        .map(|perk| string(perk, "name"))
+        .filter(|value| !value.is_empty())
+        .collect();
+    Some(RunePage {
+        name: name.to_owned(),
+        styles,
+        perks,
+    })
+}
+
 fn champion_id(value: &Value) -> Option<u64> {
     value.as_u64().filter(|&id| id > 0)
+}
+
+fn draft_actions(session: &Value) -> impl Iterator<Item = &Value> {
+    session["actions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|turn| turn.as_array().into_iter().flatten())
+}
+
+fn draft_bans(session: &Value) -> impl Iterator<Item = u64> {
+    let bans = &session["bans"];
+    ["myTeamBans", "theirTeamBans"]
+        .into_iter()
+        .flat_map(|key| bans[key].as_array().into_iter().flatten())
+        .filter_map(champion_id)
 }
 
 fn parse_draft(session: &Value, pickable: &Value) -> Option<Draft> {
@@ -310,12 +435,7 @@ fn parse_draft(session: &Value, pickable: &Value) -> Option<Draft> {
         .map_or(&[][..], Vec::as_slice);
     let mut locked_cells = BTreeSet::new();
     let mut enemies = BTreeSet::new();
-    for action in session["actions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .flat_map(|turn| turn.as_array().into_iter().flatten())
-    {
+    for action in draft_actions(session) {
         if action["type"] != "pick" || action["completed"] != true {
             continue;
         }
@@ -360,24 +480,27 @@ fn parse_draft(session: &Value, pickable: &Value) -> Option<Draft> {
             })
         })
         .collect();
-    let bans = &session["bans"];
-    let banned = ["myTeamBans", "theirTeamBans"]
-        .into_iter()
-        .flat_map(|key| bans[key].as_array().into_iter().flatten())
-        .filter_map(champion_id)
-        .collect();
     Some(Draft {
         role: string(me, "assignedPosition"),
         my_champion: ally_champion(me),
         locked: is_locked(me),
         allies,
         enemies,
-        banned,
+        banned: draft_bans(session).collect(),
         pickable: pickable
             .as_array()
             .map(|ids| ids.iter().filter_map(champion_id).collect()),
         duplicate_picks: session["allowDuplicatePicks"] == true,
+        runes: None,
     })
+}
+
+fn playing(phase: &str) -> bool {
+    matches!(phase, "GameStart" | "InProgress" | "Reconnect")
+}
+
+fn ending(phase: &str) -> bool {
+    matches!(phase, "WaitingForStats" | "PreEndOfGame" | "EndOfGame")
 }
 
 pub async fn snapshot(client: &Client, previous: &Snapshot) -> Snapshot {
@@ -391,7 +514,7 @@ pub async fn snapshot(client: &Client, previous: &Snapshot) -> Snapshot {
     if let Some((lock, phase)) = current_lcu(client).await {
         state.connected = true;
         state.phase = phase.as_str().unwrap_or("None").to_owned();
-        me = lcu(client, &lock, "/lol-summoner/v1/current-summoner")
+        me = lcu(client, &lock, CURRENT_SUMMONER)
             .await
             .unwrap_or_default();
         state.account = riot_id(&me).0;
@@ -399,41 +522,63 @@ pub async fn snapshot(client: &Client, previous: &Snapshot) -> Snapshot {
             .await
             .unwrap_or_default();
         state.platform = platform(&string(&region, "region"));
+        state.account_identity = AccountIdentity::from_client(&me, state.platform.clone());
+        let same_account = state.account_identity.as_ref().is_some_and(|current| {
+            previous
+                .account_identity
+                .as_ref()
+                .is_some_and(|account| current.matches(account))
+        });
         if state.phase == "ChampSelect" {
             if previous.phase != "ChampSelect" {
                 state.draft_generation += 1;
             }
             state.draft_context = Some(state.draft_generation);
-            if let Some(draft) = lcu(client, &lock, "/lol-champ-select/v1/session").await {
-                let pickable =
-                    lcu(client, &lock, "/lol-champ-select/v1/pickable-champion-ids").await;
+            if let Some(draft) = lcu(client, &lock, CHAMP_SELECT_SESSION).await {
+                let pickable = lcu(client, &lock, PICKABLE_CHAMPIONS).await;
                 state.draft = parse_draft(&draft, pickable.as_ref().unwrap_or(&Value::Null));
+                if let Some(draft) = state.draft.as_mut() {
+                    draft.runes = lcu(client, &lock, "/lol-perks/v1/currentpage")
+                        .await
+                        .as_ref()
+                        .and_then(rune_page);
+                }
             }
-        } else if matches!(
-            state.phase.as_str(),
-            "GameStart" | "InProgress" | "Reconnect"
-        ) {
-            session = lcu(client, &lock, "/lol-gameflow/v1/session")
+        } else if playing(&state.phase) || ending(&state.phase) {
+            session = lcu(client, &lock, GAMEFLOW_SESSION)
                 .await
                 .unwrap_or_default();
+            state.gameflow_game_id = session["gameData"]["gameId"].as_u64().filter(|&id| id > 0);
+        }
+        if ending(&state.phase) && state.account_identity.is_some() {
+            if same_account && (playing(&previous.phase) || ending(&previous.phase)) {
+                state.gameflow_game_id = state.gameflow_game_id.or(previous.gameflow_game_id);
+            }
+            let latest = post_game::fetch(client, &lock, &me, state.gameflow_game_id).await;
+            state.post_game = if same_account && ending(&previous.phase) {
+                post_game::latest(latest, previous.post_game.as_ref(), state.gameflow_game_id)
+            } else {
+                latest
+            };
+            if let Some(result) = &state.post_game {
+                state.gameflow_game_id = Some(result.game_id);
+            }
+        } else if same_account && !playing(&state.phase) && state.phase != "ChampSelect" {
+            state.post_game = previous.post_game.clone();
         }
     }
-    if !state.connected
-        || matches!(
-            state.phase.as_str(),
-            "GameStart" | "InProgress" | "Reconnect"
-        )
-    {
+    if !state.connected || playing(&state.phase) {
         let live = live_data(client).await;
         let mut players = session_players(&session, &me);
         let live_roster = live_players(&live, &players, &me);
-        if !live_roster.is_empty() {
+        let scouting_ready = !live_roster.is_empty();
+        if scouting_ready {
             state.phase = "InProgress".into();
             players = live_roster;
         }
         if !players.is_empty() {
             let data = &session["gameData"];
-            let id = data["gameId"].as_u64().filter(|&id| id > 0).map_or_else(
+            let id = state.gameflow_game_id.map_or_else(
                 || {
                     players
                         .iter()
@@ -443,7 +588,8 @@ pub async fn snapshot(client: &Client, previous: &Snapshot) -> Snapshot {
                 },
                 |id| id.to_string(),
             );
-            let queue = match data["queue"]["id"].as_u64() {
+            let queue_id = data["queue"]["id"].as_u64();
+            let queue = match queue_id {
                 Some(420) => "Ранговая · Solo/Duo".into(),
                 Some(440) => "Ранговая · Flex".into(),
                 Some(450) => "ARAM".into(),
@@ -462,19 +608,19 @@ pub async fn snapshot(client: &Client, previous: &Snapshot) -> Snapshot {
             state.game = Some(Game {
                 id,
                 queue,
+                queue_id,
                 map,
+                scouting_ready,
                 players,
             });
         }
     }
-    if matches!(
-        state.phase.as_str(),
-        "GameStart" | "InProgress" | "Reconnect"
-    ) && (previous.phase == "ChampSelect"
-        || previous
-            .game
-            .as_ref()
-            .is_none_or(|old| state.game.as_ref().is_none_or(|new| old.id == new.id)))
+    if playing(&state.phase)
+        && (previous.phase == "ChampSelect"
+            || previous
+                .game
+                .as_ref()
+                .is_none_or(|old| state.game.as_ref().is_none_or(|new| old.id == new.id)))
     {
         state.draft_context = previous.draft_context;
     }
@@ -497,21 +643,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn auto_accept_requires_an_active_unanswered_ready_check() {
-        for (state, response, pending) in [
-            ("InProgress", Some("None"), true),
-            ("InProgress", Some("Accepted"), false),
-            ("InProgress", Some("Declined"), false),
-            ("InProgress", None, false),
-            ("PartyNotReady", Some("None"), false),
-            ("Invalid", Some("None"), false),
-        ] {
-            let check = json!({"state": state, "playerResponse": response});
-            assert_eq!(ready_check_pending(&check), pending, "{check}");
-        }
-        assert!(!ready_check_pending(&Value::Null));
-    }
-    #[test]
     fn lockfile_requires_loopback_port_credentials_and_https() {
         assert_eq!(
             parse_lockfile("LeagueClient:22:53421:fixture_token:https")
@@ -533,6 +664,35 @@ mod tests {
         assert_eq!(players[0].champion, "Aatrox");
         assert_eq!(players[0].team, 100);
         assert!(players[0].is_me);
+    }
+
+    #[test]
+    fn scouting_includes_visible_players_from_both_teams_only_during_play() {
+        let live = json!({"allPlayers":[
+            {"team":"ORDER","riotId":"Me#RU1"},
+            {"team":"ORDER","riotId":"Ally#RU1"},
+            {"team":"CHAOS","riotId":"Enemy#RU1"},
+            {"team":"ORDER","summonerName":"Hidden"},
+            {"team":"CHAOS","isBot":true,"riotId":"Bot#RU1"}
+        ]});
+        let mut game = Game {
+            id: "123".into(),
+            queue: "Solo/Duo".into(),
+            queue_id: Some(420),
+            map: String::new(),
+            scouting_ready: false,
+            players: live_players(&live, &[], &json!({"riotId":"Me#RU1"})),
+        };
+        assert_eq!(game.scout_players().count(), 0);
+        game.scouting_ready = true;
+        assert_eq!(
+            game.scout_players()
+                .map(|p| p.game_name.as_str())
+                .collect::<Vec<_>>(),
+            ["Me", "Ally", "Enemy"]
+        );
+        game.players[0].is_me = false;
+        assert_eq!(game.scout_players().count(), 0);
     }
 
     #[test]

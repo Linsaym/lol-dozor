@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import offline from "./demo-catalog.json";
 import champions from "./champions-ru.json";
-import type { Player } from "./game";
 
 const cdn = "https://ddragon.leagueoflegends.com";
 const cacheKey = "dozor.catalog.v1";
@@ -173,7 +172,10 @@ export function useSpells(patch: string, championId: string, demo: boolean) {
   };
 }
 
-export function championFor(catalog: Catalog, player?: Player) {
+export function championFor(
+  catalog: Catalog,
+  player?: { champion: string; championId?: number },
+) {
   if (!player) return undefined;
   return (
     catalog.champions.find((champion) => champion.key === player.championId) ??
@@ -181,7 +183,11 @@ export function championFor(catalog: Catalog, player?: Player) {
       (champion) => champion.id.toLowerCase() === player.champion.toLowerCase(),
     ) ??
     (player.champion
-      ? { id: player.champion, key: player.championId, name: player.champion }
+      ? {
+          id: player.champion,
+          key: player.championId ?? 0,
+          name: player.champion,
+        }
       : undefined)
   );
 }

@@ -14,14 +14,31 @@ import {
   X,
 } from "lucide-react";
 import { Portrait } from "./Analytics";
+import { draftProfiles } from "./draft-data";
 import { hasBundledPortrait, type Catalog, type Champion } from "./catalog";
 import {
   draftOptions,
   type DraftFocus,
   type DraftOption,
 } from "./draft-recommendations";
-import { normalizeRole, roles, type DraftState, type Position } from "./game";
+import {
+  getOwnedChampions,
+  normalizeRole,
+  roles,
+  type AccountIdentity,
+  type DraftState,
+  type Position,
+} from "./game";
 import "./Draft.css";
+import {
+  draftTeam,
+  rateLabel,
+  recommendedBans,
+  useDraftStats,
+  useMeta,
+  type PairStat,
+} from "./meta";
+import { MetaStatus } from "./MetaPage";
 
 const poolKey = "dozor.draft.pool.v1";
 const positions = Object.keys(roles) as Position[];
@@ -33,6 +50,7 @@ const modes: readonly { id: DraftFocus; label: string }[] = [
 
 export interface DraftSelection {
   role?: Position;
+  autoOpponent?: boolean;
   opponent: number | null;
   ally: number | null;
 }
@@ -91,15 +109,17 @@ interface PickerProps {
   multiple: boolean;
   onPick: (champion: Champion) => void;
   onClose: () => void;
+  onClear?: () => void;
 }
 
-function ChampionPicker({
+export function ChampionPicker({
   title,
   catalog,
   selected,
   multiple,
   onPick,
   onClose,
+  onClear,
 }: PickerProps) {
   const dialog = useRef<HTMLDialogElement>(null);
   const searchInput = useRef<HTMLInputElement>(null);
@@ -180,12 +200,28 @@ function ChampionPicker({
         ))}
         {results.length === 0 && <p className="muted">Чемпионы не найдены.</p>}
       </div>
-      {multiple && (
+      {(multiple || onClear) && (
         <div className="draft-dialog-footer">
-          <span className="muted">В пуле {selected.size}</span>
-          <button type="button" className="button primary" onClick={onClose}>
-            Готово <Check size={15} />
-          </button>
+          {multiple ? (
+            <>
+              <span className="muted">В пуле {selected.size}</span>
+              <button
+                type="button"
+                className="button primary"
+                onClick={onClose}
+              >
+                Готово <Check size={15} />
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="button secondary"
+              onClick={onClear}
+            >
+              <X size={15} /> Очистить поле
+            </button>
+          )}
         </div>
       )}
     </dialog>
@@ -277,39 +313,52 @@ function TargetField({
   );
 }
 
+function PairRate({ stat }: { stat: PairStat }) {
+  return (
+    <p className="draft-pair-rate">
+      {rateLabel(stat.rate)} побед · {stat.games.toLocaleString("ru-RU")} игр
+    </p>
+  );
+}
+
 function OptionCard({
   option,
   catalog,
   opponent,
-  ally,
   togglePool,
 }: {
   option: DraftOption;
   catalog: Catalog;
   opponent?: Champion;
-  ally?: Champion;
   togglePool: (id: string) => void;
 }) {
-  const { champion, counter, synergy, inPool } = option;
+  const { champion, counter, links, inPool, meta, matchup } = option;
   const reasons = [
     {
       evidence: counter,
+      stat: matchup,
       label: `Матчап · ${opponent?.name}`,
       icon: Crosshair,
       kind: "against",
     },
-    {
-      evidence: synergy,
-      label: `Связка · ${ally?.name}`,
+    ...(links ?? []).map(({ ally, evidence, stat }) => ({
+      evidence,
+      stat,
+      label: `Связка · ${ally.name}`,
       icon: Shield,
-      kind: "together",
-    },
+      kind: "together" + ally.key,
+    })),
   ];
   return (
     <article className="draft-option">
       <div className="draft-option-header">
         <DraftPortrait champion={champion} catalog={catalog} />
         <h3>{champion.name}</h3>
+        {meta && (
+          <span className="draft-tier">
+            Тир {meta.tier} · {rateLabel(meta.wins / meta.games)}
+          </span>
+        )}
         <button
           type="button"
           className="icon-button draft-star"
@@ -321,16 +370,26 @@ function OptionCard({
         </button>
       </div>
       <div className="draft-reasons">
+        {meta && !counter && !matchup && !links?.length && (
+          <p className="draft-pair-rate">
+            № {meta.rank} · Пик {rateLabel(meta.pick)} · Бан{" "}
+            {rateLabel(meta.ban)} · {meta.games.toLocaleString("ru-RU")} игр
+          </p>
+        )}
         {reasons.map(
-          ({ evidence, label, icon: Icon, kind }) =>
-            evidence && (
-              <div className={`draft-reason ${kind}`} key={kind}>
+          ({ evidence, stat, label, icon: Icon, kind }) =>
+            (evidence || stat) && (
+              <div
+                className={`draft-reason ${kind === "against" ? "against" : "together"}`}
+                key={kind}
+              >
                 <strong>
                   <Icon size={14} />
                   {label}
                 </strong>
-                <p>{evidence.note[0]}</p>
-                {evidence.note[1] && (
+                {stat && <PairRate stat={stat} />}
+                {evidence && <p>{evidence.note[0]}</p>}
+                {evidence?.note[1] && (
                   <p className="draft-tradeoff">{evidence.note[1]}</p>
                 )}
               </div>
@@ -344,6 +403,7 @@ function OptionCard({
 interface DraftProps {
   catalog: Catalog;
   live?: DraftState;
+  plannerAccount?: AccountIdentity | null;
   active: boolean;
   demo: boolean;
   selection: DraftSelection;
@@ -354,6 +414,7 @@ interface DraftProps {
 export default function Draft({
   catalog,
   live,
+  plannerAccount,
   active,
   demo,
   selection,
@@ -362,32 +423,75 @@ export default function Draft({
 }: DraftProps) {
   const [pool, setPool] = useState(loadPool);
   const [poolOnly, setPoolOnly] = useState(false);
+  const [ownedOnly, setOwnedOnly] = useState(false);
+  const [collection, setCollection] = useState<{
+    account: string;
+    ids: Set<number>;
+  }>();
   const [focus, setFocus] = useState<DraftFocus>("both");
   const [picker, setPicker] = useState<Target | "pool" | null>(null);
   const [showAll, setShowAll] = useState(false);
+  const { platform, gameName, tagLine } = plannerAccount ?? {};
+  const collectionAccount = JSON.stringify([platform, gameName, tagLine]);
+  useEffect(() => {
+    if (!platform || !gameName || !tagLine) return;
+    let active = true;
+    void getOwnedChampions({ platform, gameName, tagLine })
+      .then((ids) => {
+        if (active)
+          setCollection({ account: collectionAccount, ids: new Set(ids) });
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [platform, gameName, tagLine, collectionAccount]);
+  const owned =
+    collection?.account === collectionAccount ? collection.ids : undefined;
   const poolIds = new Set(pool);
   const role = selection.role ?? normalizeRole(live?.role ?? "");
   const byKey = new Map(
     catalog.champions.map((champion) => [champion.key, champion]),
   );
-  const opponent = byKey.get(selection.opponent ?? 0);
-  const ally = byKey.get(selection.ally ?? 0);
-  const ownPick = byKey.get(live?.myChampion ?? 0);
-  const currentFocus =
-    opponent && ally ? focus : opponent ? "counter" : "synergy";
-  const options =
-    role && (opponent || ally)
-      ? draftOptions({
-          champions: catalog.champions,
-          role,
-          opponent,
-          ally,
-          focus: currentFocus,
-          live,
-          pool: poolIds,
-          poolOnly,
+  const probable =
+    role && active && selection.autoOpponent !== false && !selection.opponent
+      ? (live?.enemies ?? []).flatMap((id) => {
+          const enemy = byKey.get(id);
+          return enemy &&
+            enemy.key !== selection.ally &&
+            draftProfiles[enemy.id]?.[0].includes(role)
+            ? [enemy]
+            : [];
         })
       : [];
+  const inferred = probable.length === 1 ? probable[0] : undefined;
+  const opponent = byKey.get(selection.opponent ?? 0) ?? inferred;
+  const ally = byKey.get(selection.ally ?? 0);
+  const ownPick = byKey.get(live?.myChampion ?? 0);
+  const meta = useMeta(catalog, role, demo);
+  const team = draftTeam(catalog, role, live, ally);
+  const stats = useDraftStats(catalog.patch, role, demo, opponent, team);
+  const bans = recommendedBans(meta.rows, live, ally, opponent);
+  const currentFocus =
+    opponent && team.length ? focus : opponent ? "counter" : "synergy";
+  const options = role
+    ? draftOptions({
+        meta: meta.rows,
+        matchups: stats.counters,
+        team: stats.synergies,
+        champions:
+          ownedOnly && owned
+            ? catalog.champions.filter((champion) => owned.has(champion.key))
+            : catalog.champions,
+        role,
+        opponent,
+        ally,
+        focus: currentFocus,
+        live,
+        pool: poolIds,
+        poolOnly,
+      })
+    : [];
 
   const quickOpponents = (live?.enemies ?? []).flatMap((key) => {
     const champion = byKey.get(key);
@@ -423,16 +527,17 @@ export default function Draft({
     const other = target === "opponent" ? "ally" : "opponent";
     onChange({
       ...selection,
+      autoOpponent: target === "opponent" ? false : selection.autoOpponent,
       [target]: champion,
       [other]: champion === selection[other] ? null : selection[other],
     });
   }
   const hint = !role
     ? "Выберите позицию, чтобы отобрать подходящих чемпионов."
-    : !opponent && !ally
+    : !opponent && !team.length && !meta.rows.length
       ? "Укажите соперника или союзника, чтобы сравнить варианты."
-      : poolOnly
-        ? "В вашем пуле нет доступных вариантов для этой задачи."
+      : poolOnly || (ownedOnly && owned)
+        ? "Для этой задачи нет вариантов с выбранными фильтрами."
         : "Для выбранной ситуации нет подходящих вариантов с известной механикой.";
 
   return (
@@ -452,7 +557,7 @@ export default function Draft({
             type="button"
             onClick={onAnalytics}
           >
-            К аналитике <ArrowRight size={16} />
+            К текущему матчу <ArrowRight size={16} />
           </button>
         )}
       </header>
@@ -489,6 +594,21 @@ export default function Draft({
               Ждём состав от клиента. Уже можно выбрать чемпионов вручную.
             </p>
           )}
+          {live?.runes && (
+            <details className="draft-runes">
+              <summary>Руны · {live.runes.name}</summary>
+              {live.runes.styles.length > 0 && (
+                <p>{live.runes.styles.join(" / ")}</p>
+              )}
+              {live.runes.perks.length > 0 && (
+                <ul>
+                  {live.runes.perks.map((perk, index) => (
+                    <li key={`${index}-${perk}`}>{perk}</li>
+                  ))}
+                </ul>
+              )}
+            </details>
+          )}
           <TargetField
             target="opponent"
             selected={opponent}
@@ -505,6 +625,17 @@ export default function Draft({
             onOpen={() => setPicker("ally")}
             onPick={(key) => select("ally", key)}
           />
+          {ally && team[0]?.role && (
+            <p className="draft-current">
+              Приоритет связки · {ally.name} · {roles[team[0].role]}
+            </p>
+          )}
+          {inferred && (
+            <p className="draft-current">
+              Предполагаемый соперник на позиции — {inferred.name}. Можно
+              изменить вручную.
+            </p>
+          )}
           <div className="draft-pool">
             <div>
               <Star size={15} />
@@ -531,8 +662,56 @@ export default function Draft({
             />{" "}
             Показывать только мой пул
           </label>
+          {owned && (
+            <label className="draft-pool-filter">
+              <input
+                type="checkbox"
+                checked={ownedOnly}
+                onChange={(event) => {
+                  setOwnedOnly(event.target.checked);
+                  setShowAll(false);
+                }}
+              />
+              Только чемпионы из коллекции
+            </label>
+          )}
         </section>
         <section className="draft-results" aria-labelledby="draft-results">
+          {role && (
+            <MetaStatus
+              demo={demo}
+              loading={meta.loading || stats.loading}
+              failed={meta.failed || stats.failed}
+              retry={() => {
+                meta.retry();
+                stats.retry();
+              }}
+            />
+          )}
+          {bans.length > 0 && (
+            <section
+              className="draft-bans panel"
+              aria-label="Рекомендации по банам"
+            >
+              <h2>Кого забанить · {role && roles[role]}</h2>
+              <div>
+                {bans.map((r) => (
+                  <div key={r.champion.id}>
+                    <DraftPortrait champion={r.champion} catalog={catalog} />
+                    <div>
+                      <strong>{r.champion.name}</strong>
+                      <small>
+                        Тир {r.tier} · Винрейт {rateLabel(r.wins / r.games)}
+                      </small>
+                      <small>
+                        Пик {rateLabel(r.pick)} · Бан {rateLabel(r.ban)}
+                      </small>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
           <div className="draft-results-header">
             <div className="section-title">
               <Swords size={21} />
@@ -542,7 +721,12 @@ export default function Draft({
               {options.length > 0 ? `Вариантов: ${options.length}` : ""}
             </p>
           </div>
-          {opponent && ally && (
+          {team.length > 0 && (
+            <p className="draft-team">
+              Связки с командой · {team.map((a) => a.champion.name).join(", ")}
+            </p>
+          )}
+          {opponent && team.length > 0 && (
             <div className="draft-focus" role="group" aria-label="Что важнее">
               {modes.map((mode) => (
                 <button
@@ -573,7 +757,6 @@ export default function Draft({
                     option={option}
                     catalog={catalog}
                     opponent={opponent}
-                    ally={ally}
                     togglePool={togglePool}
                   />
                 ))}
@@ -592,6 +775,17 @@ export default function Draft({
           )}
           <details className="draft-method">
             <summary>Как сравниваются варианты</summary>
+            <p>
+              Процент в заголовке — общий винрейт на позиции. Внутри карточки
+              показаны отдельные пары. Учитываются выбранный союзник и
+              подтверждённые пики команды. Чем меньше игр, тем меньше влияние
+              винрейта. При отсутствии статистики остаются локальные объяснения.
+            </p>
+            <p>
+              Для бана выше стоят сильные и популярные чемпионы позиции с
+              высокой частотой банов. Уже занятые чемпионы и намерения союзников
+              исключены. Автобан не меняется.
+            </p>
             <p>
               Подбор учитывает позицию, точные взаимодействия способностей и
               общие механики. В режиме «Обе задачи» ценятся пики, которые

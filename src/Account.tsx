@@ -1,12 +1,20 @@
-import { ExternalLink, History, Trophy, UserRound } from "lucide-react";
-import { useEffect, useState, type FormEvent } from "react";
-import type { LinkHandler } from "./Analytics";
 import {
-  demoCatalog,
-  gameImage,
-  hasBundledPortrait,
-  type Catalog,
-} from "./catalog";
+  ChevronRight,
+  ExternalLink,
+  History,
+  Trophy,
+  UserRound,
+} from "lucide-react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
+import type { LinkHandler } from "./Analytics";
+import { championFor, type Catalog } from "./catalog";
+import { MatchDetails, MatchItems, MatchPortrait } from "./MatchDetails";
 import {
   accountPlatforms,
   desktop,
@@ -15,6 +23,7 @@ import {
   issueText,
   percentage,
   profileUrl,
+  sameAccount,
   tiers,
   type AccountIdentity,
   type AccountMatch,
@@ -70,10 +79,12 @@ export function savedAccount(): AccountIdentity | null {
 
 export function AccountSettings({
   identity,
+  detectedAccount,
   defaultPlatform,
   onSave,
 }: {
   identity: AccountIdentity | null;
+  detectedAccount: AccountIdentity | null;
   defaultPlatform: string;
   onSave: (identity: AccountIdentity | null) => void;
 }) {
@@ -159,6 +170,19 @@ export function AccountSettings({
         >
           Сохранить аккаунт
         </button>
+        {detectedAccount &&
+          accountPlatforms.some(
+            (option) => option.platform === detectedAccount.platform,
+          ) &&
+          !sameAccount(identity, detectedAccount) && (
+            <button
+              className="button secondary"
+              type="button"
+              onClick={() => save(detectedAccount)}
+            >
+              Использовать текущий аккаунт
+            </button>
+          )}
         {identity && (
           <button
             className="button secondary"
@@ -259,121 +283,89 @@ function RankCard({
   );
 }
 
+function itemVersion(match: AccountMatch, catalog: Catalog) {
+  return match.patch && !catalog.patch.startsWith(`${match.patch}.`)
+    ? `${match.patch}.1`
+    : catalog.patch;
+}
+
 function MatchRow({
   match,
   catalog,
+  onOpen,
 }: {
   match: AccountMatch;
   catalog: Catalog;
+  onOpen: (id: string) => void;
 }) {
-  const champion = catalog.champions.find(
-    (entry) => entry.id.toLowerCase() === match.champion.toLowerCase(),
-  );
+  const champion = championFor(catalog, match);
   const date = match.startedAt ? new Date(match.startedAt) : null;
   const duration = match.durationSeconds;
   const participation = match.kills + match.assists;
-  const itemPatch =
-    match.patch && !catalog.patch.startsWith(`${match.patch}.`)
-      ? `${match.patch}.1`
-      : catalog.patch;
+  const itemPatch = itemVersion(match, catalog);
 
   return (
-    <li
-      className={`account-match ${match.win ? "account-match-win" : "account-match-loss"}`}
-    >
-      <div className="account-champion">
-        {champion && (
-          <img
-            src={gameImage(
-              catalog.patch,
-              "champion",
-              `${champion.id}.png`,
-              catalog.patch === demoCatalog.patch &&
-                hasBundledPortrait(champion.id),
-            )}
-            alt=""
-            width={36}
-            height={36}
-            loading="lazy"
-          />
-        )}
-        <div>
-          <strong>
-            {champion?.name ?? (match.champion || "Чемпион неизвестен")}
-          </strong>
-          <small className="muted">
-            {queues[match.queueId] ?? "Другой режим"}
-          </small>
-        </div>
-      </div>
-      <div className="account-match-stat">
-        <strong className="account-result">
-          {match.win ? "Победа" : "Поражение"}
-        </strong>
-        <small className="numeric" title="Убийства / смерти / содействия">
-          {match.kills} / {match.deaths} / {match.assists}
-        </small>
-      </div>
-      <div
-        className="account-match-stat numeric"
-        title="Убитые миньоны и нейтральные монстры"
+    <li className={match.win ? "account-match-win" : "account-match-loss"}>
+      <button
+        type="button"
+        className="account-match"
+        id={`match-${match.id}`}
+        aria-label={`Статистика матча · ${champion?.name ?? match.champion} · ${date ? matchDate.format(date) : match.id}`}
+        onClick={() => onOpen(match.id)}
       >
-        <strong>{match.cs ?? "—"} CS</strong>
-        {match.cs != null && duration ? (
-          <small className="muted">
-            {farmRate.format((match.cs * 60) / duration)} CS/мин
-          </small>
-        ) : null}
-      </div>
-      <div className="account-match-stat numeric">
-        <strong>
-          {match.teamKills && participation <= match.teamKills
-            ? percentage(participation, match.teamKills)
-            : "—"}
-        </strong>
-        <small className="muted">Участие в убийствах</small>
-      </div>
-      <div className="account-items">
-        {[...match.items, ...(match.trinket ? [match.trinket] : [])].map(
-          (item, index) => {
-            const label = catalog.items[item] ?? `Предмет ${item}`;
-            const file = `${item}.png`;
-            return (
-              <img
-                key={`${item}-${index}`}
-                src={gameImage(itemPatch, "item", file, false)}
-                alt={label}
-                title={label}
-                width={23}
-                height={23}
-                loading="lazy"
-                onError={({ currentTarget }) => {
-                  const fallback = gameImage(
-                    catalog.patch,
-                    "item",
-                    file,
-                    false,
-                  );
-                  if (currentTarget.src !== fallback)
-                    currentTarget.src = fallback;
-                }}
-              />
-            );
-          },
-        )}
-      </div>
-      <div className="account-match-stat account-match-time numeric">
-        {duration ? (
-          <strong>
-            {Math.floor(duration / 60)} мин {duration % 60} с
+        <span className="account-champion">
+          <MatchPortrait player={match} catalog={catalog} />
+          <span>
+            <strong>
+              {champion?.name ?? (match.champion || "Чемпион неизвестен")}
+            </strong>
+            <small className="muted">
+              {queues[match.queueId] ?? "Другой режим"}
+            </small>
+          </span>
+        </span>
+        <span className="account-match-stat">
+          <strong className="account-result">
+            {match.win ? "Победа" : "Поражение"}
           </strong>
-        ) : null}
-        {date && (
-          <time className="muted" dateTime={date.toISOString()}>
-            {matchDate.format(date)}
-          </time>
-        )}
-      </div>
+          <small className="numeric" title="Убийства / смерти / содействия">
+            {match.kills} / {match.deaths} / {match.assists}
+          </small>
+        </span>
+        <span
+          className="account-match-stat numeric"
+          title="Убитые миньоны и нейтральные монстры"
+        >
+          <strong>{match.cs ?? "—"} CS</strong>
+          {match.cs != null && duration ? (
+            <small className="muted">
+              {farmRate.format((match.cs * 60) / duration)} CS/мин
+            </small>
+          ) : null}
+        </span>
+        <span className="account-match-stat numeric">
+          <strong>
+            {match.teamKills && participation <= match.teamKills
+              ? percentage(participation, match.teamKills)
+              : "—"}
+          </strong>
+          <small className="muted">Участие в убийствах</small>
+        </span>
+        <MatchItems player={match} catalog={catalog} itemPatch={itemPatch} />
+        <span className="account-match-stat account-match-time numeric">
+          {duration ? (
+            <strong>
+              {Math.floor(duration / 60)} мин {duration % 60} с
+            </strong>
+          ) : null}
+          {date && (
+            <time className="muted" dateTime={date.toISOString()}>
+              {matchDate.format(date)}
+            </time>
+          )}
+        </span>
+        <ChevronRight className="match-toggle" size={18} />
+      </button>
     </li>
   );
 }
@@ -381,9 +373,11 @@ function MatchRow({
 function AccountStats({
   profile,
   catalog,
+  onOpen,
 }: {
   profile: AccountProfile;
   catalog: Catalog;
+  onOpen: (id: string) => void;
 }) {
   const { matches, issue } = profile.history;
   const wins = matches.filter((match) => match.win).length;
@@ -421,7 +415,12 @@ function AccountStats({
             </p>
             <ol>
               {matches.map((match) => (
-                <MatchRow key={match.id} match={match} catalog={catalog} />
+                <MatchRow
+                  key={match.id}
+                  match={match}
+                  catalog={catalog}
+                  onOpen={onOpen}
+                />
               ))}
             </ol>
           </div>
@@ -436,13 +435,21 @@ function AccountStats({
 }
 
 export default function Account({
+  matchId,
+  onMatch,
   identity,
+  local,
+  lastGameId,
   keyStatus,
   catalog,
   onSettings,
   onLink,
 }: {
+  matchId?: string;
+  onMatch: (id?: string) => void;
   identity: AccountIdentity | null;
+  local: boolean;
+  lastGameId?: number;
   keyStatus: KeyStatus;
   catalog: Catalog;
   onSettings: () => void;
@@ -455,13 +462,24 @@ export default function Account({
     error?: string;
   }>();
   const { configured, revision } = keyStatus;
-  const request = JSON.stringify([identity, revision, attempt]);
+  const { platform, gameName, tagLine } = identity ?? {};
+  const available = local || configured;
+  const request = JSON.stringify([
+    platform,
+    gameName,
+    tagLine,
+    local,
+    configured,
+    revision,
+    local ? lastGameId : null,
+    attempt,
+  ]);
   const current = result?.request === request ? result : undefined;
 
   useEffect(() => {
-    if (!desktop || !identity || !configured) return;
+    if (!desktop || !platform || !gameName || !tagLine || !available) return;
     let active = true;
-    void getAccountProfile(identity, revision).then(
+    void getAccountProfile({ platform, gameName, tagLine }, revision).then(
       (profile) => {
         if (active) setResult({ request, profile });
       },
@@ -472,7 +490,7 @@ export default function Account({
     return () => {
       active = false;
     };
-  }, [identity, configured, revision, request]);
+  }, [platform, gameName, tagLine, available, revision, request]);
 
   const url =
     identity &&
@@ -488,6 +506,41 @@ export default function Account({
   const profile = current?.profile;
   const issue = profile?.rankIssue ?? profile?.history.issue;
   const error = current?.error ?? (issue && issueText[issue]);
+  const origin = useRef<{ id: string; top: number } | null>(null);
+  const match = profile?.history.matches.find((game) => game.id === matchId);
+
+  useEffect(() => {
+    if (matchId && !match && (current || !available || !identity)) onMatch();
+  }, [matchId, match, current, available, identity, onMatch]);
+
+  useLayoutEffect(() => {
+    if (match) {
+      window.scrollTo(0, 0);
+    } else if (profile && origin.current) {
+      const { id, top } = origin.current;
+      origin.current = null;
+      document.getElementById(`match-${id}`)?.focus({ preventScroll: true });
+      window.scrollTo(0, top);
+    }
+  }, [match, profile]);
+
+  function openMatch(id: string) {
+    origin.current = { id, top: window.scrollY };
+    onMatch(id);
+  }
+
+  if (match) {
+    return (
+      <MatchDetails
+        match={match}
+        catalog={catalog}
+        itemPatch={itemVersion(match, catalog)}
+        queue={queues[match.queueId] ?? "Другой режим"}
+        date={match.startedAt ? matchDate.format(match.startedAt) : null}
+        onBack={() => onMatch()}
+      />
+    );
+  }
 
   return (
     <div className="account-page">
@@ -497,7 +550,7 @@ export default function Account({
           {identity && (
             <p>
               <strong>{identity.gameName}</strong> #{identity.tagLine} ·{" "}
-              {server}
+              {server ?? identity.platform.toUpperCase()}
             </p>
           )}
         </div>
@@ -514,6 +567,15 @@ export default function Account({
                 Открыть в League of Graphs <ExternalLink size={16} />
               </a>
             )}
+            {profile && (
+              <button
+                type="button"
+                className="text-button"
+                onClick={() => setAttempt((value) => value + 1)}
+              >
+                Обновить
+              </button>
+            )}
             <button type="button" className="text-button" onClick={onSettings}>
               Изменить аккаунт
             </button>
@@ -526,19 +588,16 @@ export default function Account({
             <UserRound size={24} />
           </span>
           <h2>Добавьте свой Riot ID</h2>
-          <p>
-            Укажите аккаунт в настройках, чтобы увидеть свои ранги и недавние
-            матчи.
-          </p>
+          <p>Войдите в League of Legends или укажите аккаунт в настройках.</p>
           <button type="button" className="button primary" onClick={onSettings}>
             Открыть настройки
           </button>
         </div>
       ) : !desktop ? (
         <p className="notice" role="status">
-          Статистика Riot API доступна в приложении Windows.
+          Статистика аккаунта доступна в приложении Windows.
         </p>
-      ) : !configured ? (
+      ) : !available ? (
         <div className="notice" role="status">
           <span>{issueText.missingKey}</span>
           <button type="button" className="text-button" onClick={onSettings}>
@@ -563,7 +622,13 @@ export default function Account({
               </button>
             </div>
           )}
-          {profile && <AccountStats profile={profile} catalog={catalog} />}
+          {profile && (
+            <AccountStats
+              profile={profile}
+              catalog={catalog}
+              onOpen={openMatch}
+            />
+          )}
         </>
       )}
     </div>

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-opgg-rank"
+description = "Enables the opgg_rank command without any pre-configured scope."
+commands.allow = ["opgg_rank"]
+
+[[permission]]
+identifier = "deny-opgg-rank"
+description = "Denies the opgg_rank command without any pre-configured scope."
+commands.deny = ["opgg_rank"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-show-preparation-log"
+description = "Enables the show_preparation_log command without any pre-configured scope."
+commands.allow = ["show_preparation_log"]
+
+[[permission]]
+identifier = "deny-show-preparation-log"
+description = "Denies the show_preparation_log command without any pre-configured scope."
+commands.deny = ["show_preparation_log"]

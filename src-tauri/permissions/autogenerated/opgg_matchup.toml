@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-opgg-matchup"
+description = "Enables the opgg_matchup command without any pre-configured scope."
+commands.allow = ["opgg_matchup"]
+
+[[permission]]
+identifier = "deny-opgg-matchup"
+description = "Denies the opgg_matchup command without any pre-configured scope."
+commands.deny = ["opgg_matchup"]

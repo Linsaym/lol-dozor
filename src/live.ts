@@ -2,11 +2,17 @@ import { useEffect, useState } from "react";
 import {
   desktop,
   getSnapshot,
-  getStats,
+  getScoutHistory,
+  getScoutRanks,
+  getOpggRank,
+  issueText,
+  scoutQueue,
+  type Issue,
+  type Match,
   type KeyStatus,
-  type Player,
   type Snapshot,
-  type Stats,
+  type ScoutHistory,
+  type ScoutRank,
 } from "./game";
 
 export function useLeagueClient() {
@@ -42,56 +48,164 @@ export function useLeagueClient() {
   return { snapshot, error };
 }
 
-const rosterSeparator = "|";
+function failure(issue: unknown): Issue {
+  return typeof issue === "string" &&
+    Object.prototype.hasOwnProperty.call(issueText, issue)
+    ? (issue as Issue)
+    : "unavailable";
+}
+
+interface Scouting {
+  request: string;
+  opgg?: boolean;
+  ranks: Record<string, ScoutRank>;
+  histories: Record<string, ScoutHistory>;
+  issue?: Issue;
+  finished: boolean;
+}
 
 export function useMatchStats(
-  id: string,
-  players: Player[],
+  game: Match | null | undefined,
+  platform: string,
   key: KeyStatus,
-  refresh: number,
+  allowOpgg: boolean,
 ) {
-  const roster = players
-    .filter((player) => player.gameName || player.isMe)
-    .map((p) => p.slot)
-    .join(rosterSeparator);
-  const requestId = JSON.stringify([id, roster, key.revision, refresh]);
-  const [result, setResult] = useState<{
-    id: string;
-    stats: Record<string, Stats>;
-  }>({ id: "", stats: {} });
+  const riot = key.configured && key.issue !== "invalidKey";
+  const id = game?.id ?? "";
+  const me = game?.players.find((player) => player.isMe);
+  const visible =
+    game?.scoutingReady && me
+      ? game.players
+          .filter((p) => p.gameName && p.tagLine)
+          .sort(
+            (a, b) => Number(a.team === me.team) - Number(b.team === me.team),
+          )
+      : [];
+  const [attempt, setAttempt] = useState(0);
+  const slots = JSON.stringify(visible.map((player) => player.slot));
+  const request =
+    desktop && (riot || allowOpgg) && id && visible.length
+      ? JSON.stringify([
+          platform,
+          id,
+          riot,
+          allowOpgg,
+          scoutQueue(game?.queueId),
+          key.revision,
+          attempt,
+          visible.map((p) => [p.slot, p.gameName, p.tagLine]),
+        ])
+      : "";
+  const [board, setBoard] = useState<Scouting>();
   useEffect(() => {
-    if (!desktop || !id || !roster || !key.configured) return;
+    if (!request) return;
     let disposed = false;
-    for (const slot of roster.split(rosterSeparator)) {
-      void getStats(id, slot, key.revision)
-        .catch((issue: Stats["issue"]): Stats => ({
-          rank: null,
-          matches: [],
-          issue,
-        }))
-        .then((data) => {
+    async function scout() {
+      const players: string[] = JSON.parse(slots);
+      const ranks = riot ? await getScoutRanks(id, key.revision) : {};
+      if (disposed) return;
+      const histories: Record<string, ScoutHistory> = {};
+      if (
+        allowOpgg &&
+        (!riot || players.some((slot) => ranks[slot]?.issue === "invalidKey"))
+      ) {
+        const profiles: Record<string, ScoutRank> = {};
+        for (const slot of players) {
           if (disposed) return;
-          setResult((previous) => ({
-            id: requestId,
-            stats: {
-              ...(previous.id === requestId ? previous.stats : {}),
-              [slot]: data,
-            },
-          }));
-        });
+          let stop = false;
+          try {
+            profiles[slot] = { rank: await getOpggRank(id, slot) };
+          } catch (error) {
+            const issue = failure(error);
+            profiles[slot] = { rank: null, issue };
+            stop =
+              issue === "rateLimited" ||
+              issue === "unsupportedRegion" ||
+              issue === "unavailable";
+          }
+          if (disposed) return;
+          setBoard({
+            request,
+            ranks: { ...profiles },
+            histories,
+            opgg: true,
+            issue: stop ? (profiles[slot].issue ?? undefined) : undefined,
+            finished: stop || slot === players[players.length - 1],
+          });
+          if (stop) return;
+        }
+        return;
+      }
+      const publish = (finished: boolean) => {
+        setBoard({ request, ranks, histories: { ...histories }, finished });
+      };
+      publish(false);
+      for (const full of [false, true]) {
+        for (const slot of players) {
+          if (disposed) return;
+          const previous = histories[slot];
+          if (!ranks[slot] || ranks[slot].issue || (full && !previous?.more))
+            continue;
+          try {
+            const history = await getScoutHistory(id, slot, key.revision, full);
+            if (disposed) return;
+            histories[slot] = {
+              ...history,
+              mastery: history.mastery ?? previous?.mastery,
+              matches:
+                history.issue &&
+                previous &&
+                previous.matches.length > history.matches.length
+                  ? previous.matches
+                  : history.matches,
+            };
+          } catch (error) {
+            if (disposed) return;
+            histories[slot] = {
+              matches: previous?.matches ?? [],
+              mastery: previous?.mastery,
+              issue: failure(error),
+            };
+          }
+          const issue = histories[slot].issue;
+          if (
+            issue === "invalidKey" ||
+            issue === "keyChanged" ||
+            issue === "rateLimited"
+          ) {
+            publish(true);
+            return;
+          }
+          publish(false);
+        }
+      }
+      publish(true);
     }
+    void scout().catch((error) => {
+      if (!disposed)
+        setBoard({
+          request,
+          ranks: {},
+          histories: {},
+          issue: failure(error),
+          finished: true,
+        });
+    });
     return () => {
       disposed = true;
     };
-  }, [id, key.configured, key.revision, requestId, roster]);
+  }, [request, slots, id, key.revision, riot, allowOpgg]);
+
+  const active = board?.request === request ? board : undefined;
   return {
-    stats: result.id === requestId ? result.stats : {},
-    loading:
-      desktop &&
-      key.configured &&
-      Boolean(id && roster) &&
-      (result.id !== requestId ||
-        Object.keys(result.stats).length <
-          roster.split(rosterSeparator).length),
+    request,
+    opgg: active?.opgg ?? (!riot && allowOpgg),
+    ranks: active?.ranks,
+    issue:
+      active?.issue ??
+      (!allowOpgg && key.issue === "invalidKey" ? "invalidKey" : undefined),
+    histories: active?.histories ?? {},
+    loading: Boolean(request && !active?.finished),
+    retry: () => setAttempt((value) => value + 1),
   };
 }
