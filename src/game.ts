@@ -1,4 +1,4 @@
-import { invoke, isTauri } from "@tauri-apps/api/core";
+import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 
 export type Issue =
   | "missingKey"
@@ -37,6 +37,10 @@ export interface PlayerPerformance {
 }
 
 export interface PostGame {
+  participants?: MatchParticipant[];
+  teams?: AccountMatch["teams"];
+  startedAt?: number | null;
+  queueId?: number | null;
   gameId: number;
   championId: number | null;
   durationSeconds: number | null;
@@ -63,6 +67,7 @@ export interface Snapshot {
 export interface DraftState {
   role: string;
   myChampion: number | null;
+  banComplete: boolean;
   locked: boolean;
   allies: { champion: number; role: string; locked: boolean }[];
   enemies: number[];
@@ -166,6 +171,7 @@ export interface MatchParticipant {
 }
 
 export interface AccountMatch extends Recent {
+  rankRequest?: number;
   id: string;
   startedAt: number | null;
   durationSeconds: number | null;
@@ -235,8 +241,46 @@ export const showPreparationLog = () => invoke<void>("show_preparation_log");
 export const getKeyStatus = () => invoke<KeyStatus>("key_status");
 export const saveKey = (key: string) => invoke<KeyStatus>("save_key", { key });
 export const checkKey = () => invoke<KeyStatus>("check_key");
-export const getScoutRanks = (gameId: string, revision: number) =>
-  invoke<Record<string, ScoutRank>>("scout_ranks", { gameId, revision });
+export function getScoutRanks(
+  gameId: string,
+  revision: number,
+  onRank: (row: [string, ScoutRank]) => void,
+) {
+  const progress = new Channel<[string, ScoutRank]>();
+  progress.onmessage = onRank;
+  return invoke<Record<string, ScoutRank>>("scout_ranks", {
+    gameId,
+    revision,
+    progress,
+  });
+}
+export interface OpScore {
+  champion: number;
+  team: number;
+  kills: number;
+  deaths: number;
+  assists: number;
+  score: number;
+  rank: number;
+}
+export interface ScoreGame {
+  duration?: number | null;
+  id: string;
+  createdAt: string;
+  personal: OpScore | null;
+}
+export const getScoreHistory = (account: AccountIdentity, latest = false) =>
+  invoke<ScoreGame[]>("opgg_score_history", { account, latest });
+export const getOpScores = (platform: string, game: ScoreGame) =>
+  invoke<OpScore[]>("opgg_scores", {
+    platform,
+    gameId: game.id,
+    createdAt: game.createdAt,
+  });
+export const getMatchRanks = (requestId: number) =>
+  invoke<Record<number, Rank | null>>("match_ranks", { requestId });
+export const getPostDetails = (gameId: number) =>
+  invoke<AccountMatch>("post_game_details", { gameId });
 export const getOpggRank = (gameId: string, slot: string) =>
   invoke<Rank | null>("opgg_rank", { gameId, slot });
 export const getScoutHistory = (
@@ -245,12 +289,54 @@ export const getScoutHistory = (
   revision: number,
   full: boolean,
 ) => invoke<ScoutHistory>("player_stats", { gameId, slot, revision, full });
-export const getAccountProfile = (
+type ProfileListener = (profile: AccountProfile) => void;
+const profiles = new Map<
+  string,
+  { listeners: Set<ProfileListener>; request: Promise<AccountProfile> }
+>();
+export function getAccountProfile(
   identity: AccountIdentity,
   revision: number,
-) => invoke<AccountProfile>("account_profile", { ...identity, revision });
-export const getOwnedChampions = (account: AccountIdentity) =>
-  invoke<number[]>("owned_champions", { account });
+  onPreview: ProfileListener,
+  lastGameId?: number,
+) {
+  const key = JSON.stringify([identity, revision, lastGameId]);
+  const pending = profiles.get(key);
+  if (pending) {
+    pending.listeners.add(onPreview);
+    return pending.request;
+  }
+  const listeners = new Set([onPreview]);
+  const progress = new Channel<AccountProfile>();
+  progress.onmessage = (profile) =>
+    listeners.forEach((listener) => listener(profile));
+  const request = invoke<AccountProfile>("account_profile", {
+    ...identity,
+    revision,
+    progress,
+  }).finally(() => {
+    profiles.delete(key);
+    listeners.clear();
+  });
+  profiles.set(key, { listeners, request });
+  return request;
+}
+
+let collection:
+  { key: string; until: number; request: Promise<number[]> } | undefined;
+export function getOwnedChampions(account: AccountIdentity) {
+  const key = JSON.stringify(account);
+  if (collection?.key === key && collection.until > Date.now())
+    return collection.request;
+  const request = invoke<number[]>("owned_champions", { account }).catch(
+    (error: unknown) => {
+      if (collection?.request === request) collection = undefined;
+      throw error;
+    },
+  );
+  collection = { key, until: Date.now() + 300000, request };
+  return request;
+}
 
 const graphRegions = new Map(
   Object.entries({
@@ -356,4 +442,21 @@ export const tiers: Record<string, string> = {
 
 export function percentage(wins: number, total: number) {
   return total ? `${Math.round((wins / total) * 100)}%` : "—";
+}
+
+export interface MonthHistory {
+  complete: boolean;
+  games: Record<
+    string,
+    { startedAt: number; championId: number; win: boolean }
+  >;
+}
+export function monthHistory(
+  account: AccountIdentity,
+  revision: number,
+  onPreview: (history: MonthHistory) => void,
+) {
+  const progress = new Channel<MonthHistory>();
+  progress.onmessage = onPreview;
+  return invoke<MonthHistory>("month_history", { account, revision, progress });
 }

@@ -22,6 +22,7 @@ export function useLeagueClient() {
     if (!desktop) return;
     let disposed = false;
     let timeout: number | undefined;
+    let lastSnapshot = "";
     async function poll() {
       let delay = 2500;
       try {
@@ -30,7 +31,11 @@ export function useLeagueClient() {
           delay = 900;
         }
         if (!disposed) {
-          setSnapshot(next);
+          const serialized = JSON.stringify(next);
+          if (serialized !== lastSnapshot) {
+            lastSnapshot = serialized;
+            setSnapshot(next);
+          }
           setError(false);
         }
       } catch {
@@ -78,7 +83,9 @@ export function useMatchStats(
       ? game.players
           .filter((p) => p.gameName && p.tagLine)
           .sort(
-            (a, b) => Number(a.team === me.team) - Number(b.team === me.team),
+            (a, b) =>
+              Number(a.team === me.team) - Number(b.team === me.team) ||
+              Number(b.role === me.role) - Number(a.role === me.role),
           )
       : [];
   const [attempt, setAttempt] = useState(0);
@@ -102,7 +109,22 @@ export function useMatchStats(
     let disposed = false;
     async function scout() {
       const players: string[] = JSON.parse(slots);
-      const ranks = riot ? await getScoutRanks(id, key.revision) : {};
+      const partial: Record<string, ScoutRank> = {};
+      let collecting = true;
+      const ranks = riot
+        ? await getScoutRanks(id, key.revision, ([slot, rank]) => {
+            if (disposed || !collecting) return;
+            partial[slot] = rank;
+            setBoard({
+              request,
+              ranks: { ...partial },
+              histories: {},
+              finished: false,
+            });
+          }).finally(() => {
+            collecting = false;
+          })
+        : {};
       if (disposed) return;
       const histories: Record<string, ScoutHistory> = {};
       if (

@@ -1,4 +1,6 @@
 mod limits;
+pub mod month;
+use futures_util::{StreamExt, stream};
 
 use crate::client::{AccountIdentity, Game, Player, string};
 use reqwest::{Client, StatusCode, Url, header::HeaderValue};
@@ -35,7 +37,7 @@ pub struct KeyStatus {
     issue: Option<Issue>,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScoutRank {
     pub rank: Option<Rank>,
@@ -106,9 +108,11 @@ pub struct Rank {
     pub losses: u64,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Recent {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rank_request: Option<u64>,
     pub id: String,
     pub started_at: Option<u64>,
     pub duration_seconds: Option<u64>,
@@ -154,6 +158,7 @@ pub struct Recent {
 
 const PROFILE_TTL: Duration = Duration::from_secs(15 * 60);
 const IDENTITY_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const MASTERY_TTL: Duration = Duration::from_secs(86400);
 const MATCH_TTL: Duration = Duration::from_secs(3600);
 
 fn scout_queue(queue_id: Option<u64>) -> (u64, &'static str) {
@@ -218,8 +223,37 @@ impl State {
 }
 
 pub struct Riot {
+    disk: crate::cache::Cache,
+    flights: [Mutex<()>; 64],
+    network: tokio::sync::Semaphore,
     client: Client,
     state: Mutex<State>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum CachePolicy {
+    None,
+    Spectator,
+    Profile,
+    Identity,
+    Mastery,
+    Match,
+}
+
+impl CachePolicy {
+    fn memory_ttl(self) -> Duration {
+        match self {
+            Self::None => Duration::ZERO,
+            Self::Spectator => Duration::from_secs(20),
+            Self::Profile => PROFILE_TTL,
+            Self::Identity => IDENTITY_TTL,
+            Self::Mastery => MASTERY_TTL,
+            Self::Match => MATCH_TTL,
+        }
+    }
+    fn on_disk(self) -> bool {
+        matches!(self, Self::Identity | Self::Mastery | Self::Match)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -230,7 +264,7 @@ enum RequestMode {
 }
 
 impl Riot {
-    pub fn new(client: Client, path: &Path) -> Self {
+    pub fn new(client: Client, path: &Path, disk: crate::cache::Cache) -> Self {
         let mut state = State::default();
         match fs::read(path) {
             Ok(ciphertext) => match crypt(&ciphertext, false)
@@ -245,7 +279,17 @@ impl Riot {
         Self {
             client,
             state: Mutex::new(state),
+            disk,
+            flights: std::array::from_fn(|_| Mutex::new(())),
+            network: tokio::sync::Semaphore::new(3),
         }
+    }
+
+    pub async fn invalidate_profiles(&self) {
+        self.state.lock().await.cache.retain(|url, _| {
+            let path = url.path();
+            !(path.starts_with("/lol/league/") || path.ends_with("/ids"))
+        });
     }
 
     pub async fn status(&self) -> KeyStatus {
@@ -294,7 +338,7 @@ impl Riot {
         self.get(
             url(platform, &["lol", "status", "v4", "platform-data"]),
             revision,
-            Duration::ZERO,
+            CachePolicy::None,
             RequestMode::KeyCheck,
         )
         .await?;
@@ -305,12 +349,27 @@ impl Riot {
         &self,
         url: Url,
         revision: u64,
-        ttl: Duration,
+        policy: CachePolicy,
         mode: RequestMode,
     ) -> Result<Value, Issue> {
+        let ttl = policy.memory_ttl();
+        let id = {
+            let state = self.state.lock().await;
+            if state.revision != revision {
+                return Err(Issue::KeyChanged);
+            }
+            crate::cache::key(
+                state.key.as_ref().ok_or(Issue::MissingKey)?.as_bytes(),
+                url.as_str(),
+            )
+        };
+        let _flight = self.flights[usize::from(id[0]) % self.flights.len()]
+            .lock()
+            .await;
+        let mut read_disk = policy.on_disk();
         let mut retried = false;
         loop {
-            let mut state = self.state.lock().await;
+            let state = self.state.lock().await;
             if state.revision != revision {
                 return Err(Issue::KeyChanged);
             }
@@ -323,20 +382,49 @@ impl Riot {
                         ttl.min(PROFILE_TTL)
                     }
             {
+                crate::metrics::RIOT.hit();
                 return data.clone().ok_or(Issue::NotFound);
             }
             if state.issue == Some(Issue::InvalidKey) && mode != RequestMode::KeyCheck {
                 return Err(Issue::InvalidKey);
             }
+            if read_disk {
+                read_disk = false;
+                drop(state);
+                if let Some(data) = self.disk.read(id).await {
+                    let mut state = self.state.lock().await;
+                    if state.revision != revision {
+                        return Err(Issue::KeyChanged);
+                    }
+                    if policy == CachePolicy::Match {
+                        state.remember(url, Some(data.clone()));
+                    }
+                    return Ok(data);
+                }
+                continue;
+            }
+            drop(state);
+            let permit = self
+                .network
+                .acquire()
+                .await
+                .map_err(|_| Issue::Unavailable)?;
+            let mut state = self.state.lock().await;
+            if state.revision != revision {
+                return Err(Issue::KeyChanged);
+            }
             let key = state.key.as_ref().ok_or(Issue::MissingKey)?;
             let mut header = HeaderValue::from_str(key).map_err(|_| Issue::InvalidKey)?;
             header.set_sensitive(true);
-            let wait = state.limits.reserve(now);
+            let wait = state.limits.reserve(Instant::now());
             if !wait.is_zero() {
                 drop(state);
+                drop(permit);
                 tokio::time::sleep(wait).await;
                 continue;
             }
+            drop(state);
+            let timer = crate::metrics::RIOT.start();
             let response = self
                 .client
                 .get(url.clone())
@@ -344,11 +432,22 @@ impl Riot {
                 .send()
                 .await
                 .map_err(|_| Issue::Unavailable)?;
-            let limited = response.status() == StatusCode::TOO_MANY_REQUESTS;
-            state
-                .limits
-                .observe(response.headers(), limited, Instant::now());
-            let issue = match response.status() {
+            let status = response.status();
+            let headers = response.headers().clone();
+            let data = if status.is_success() {
+                response.json::<Value>().await.ok()
+            } else {
+                None
+            };
+            drop(timer);
+            drop(permit);
+            let mut state = self.state.lock().await;
+            if state.revision != revision {
+                return Err(Issue::KeyChanged);
+            }
+            let limited = status == StatusCode::TOO_MANY_REQUESTS;
+            state.limits.observe(&headers, limited, Instant::now());
+            let issue = match status {
                 StatusCode::FORBIDDEN if mode == RequestMode::Optional => Issue::Unavailable,
                 StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Issue::InvalidKey,
                 StatusCode::TOO_MANY_REQUESTS => {
@@ -360,10 +459,18 @@ impl Riot {
                 }
                 StatusCode::NOT_FOUND => Issue::NotFound,
                 status if status.is_success() => {
-                    let data: Value = response.json().await.map_err(|_| Issue::Unavailable)?;
+                    let data = data.ok_or(Issue::Unavailable)?;
                     state.issue = None;
                     if !ttl.is_zero() {
                         state.remember(url, Some(data.clone()));
+                    }
+                    drop(state);
+                    if policy == CachePolicy::Match && data["info"]["participants"].is_array() {
+                        self.disk
+                            .save(id, data.clone(), crate::cache::MATCH_AGE)
+                            .await;
+                    } else if matches!(policy, CachePolicy::Identity | CachePolicy::Mastery) {
+                        self.disk.save(id, data.clone(), ttl).await;
                     }
                     return Ok(data);
                 }
@@ -385,32 +492,42 @@ impl Riot {
         game: &Game,
         account: Option<&AccountIdentity>,
         revision: u64,
+        progress: &tauri::ipc::Channel<(String, ScoutRank)>,
     ) -> Result<HashMap<String, ScoutRank>, Issue> {
         let region = route(platform).ok_or(Issue::UnsupportedRegion)?;
-        let players: Vec<_> = game.scout_players().collect();
+        let mut players: Vec<_> = game.scout_players().collect();
+        if let Some(me) = game.players.iter().find(|p| p.is_me) {
+            players.sort_by_key(|p| (p.team == me.team, p.role != me.role));
+        }
         if let (Ok(game_id), Some(account)) = (game.id.parse(), account) {
             self.cache_spectator_ids(account, region, game_id, &players, revision)
                 .await;
         }
         let (_, queue) = scout_queue(game.queue_id);
         let mut ranks = HashMap::new();
-        for player in players {
-            let result = async {
-                let puuid = self
-                    .player_puuid(region, &player.game_name, &player.tag_line, revision)
-                    .await?;
-                let entries = self.ranked_entries(platform, &puuid, revision).await?;
-                entries.as_array().ok_or(Issue::Unavailable)?;
-                Ok(rank_for(&entries, queue))
-            };
-            let rank = match result.await {
-                Ok(rank) => ScoutRank { rank, issue: None },
-                Err(issue) => ScoutRank {
-                    rank: None,
-                    issue: Some(issue),
-                },
-            };
-            ranks.insert(player.slot.clone(), rank);
+        let mut jobs = stream::iter(players.into_iter().cloned().collect::<Vec<_>>())
+            .map(|player| async move {
+                let result = async {
+                    let puuid = self
+                        .player_puuid(region, &player.game_name, &player.tag_line, revision)
+                        .await?;
+                    let entries = self.ranked_entries(platform, &puuid, revision).await?;
+                    entries.as_array().ok_or(Issue::Unavailable)?;
+                    Ok(rank_for(&entries, queue))
+                };
+                let rank = match result.await {
+                    Ok(rank) => ScoutRank { rank, issue: None },
+                    Err(issue) => ScoutRank {
+                        rank: None,
+                        issue: Some(issue),
+                    },
+                };
+                (player.slot, rank)
+            })
+            .buffer_unordered(3);
+        while let Some((slot, rank)) = jobs.next().await {
+            let _ = progress.send((slot.clone(), rank.clone()));
+            ranks.insert(slot, rank);
         }
         Ok(ranks)
     }
@@ -474,7 +591,7 @@ impl Riot {
                     ],
                 ),
                 revision,
-                Duration::from_secs(20),
+                CachePolicy::Spectator,
                 RequestMode::Optional,
             )
             .await
@@ -517,6 +634,7 @@ impl Riot {
                 if full { 10 } else { 5 },
                 Some(queue),
                 revision,
+                &[],
             )
             .await;
         history.matches.retain(|game| {
@@ -545,7 +663,7 @@ impl Riot {
                 .get(
                     endpoint,
                     revision,
-                    Duration::from_secs(6 * 3600),
+                    CachePolicy::Mastery,
                     RequestMode::Optional,
                 )
                 .await
@@ -607,7 +725,9 @@ impl Riot {
             }
         }
         if need_history {
-            let history = self.history(region, &puuid, 12, None, revision).await;
+            let history = self
+                .history(region, &puuid, 12, None, revision, &profile.history.matches)
+                .await;
             if history.issue.is_none() || history.matches.len() >= profile.history.matches.len() {
                 profile.history = history;
             } else {
@@ -631,13 +751,25 @@ impl Riot {
             .get(
                 account_url(region, game_name, tag_line),
                 revision,
-                IDENTITY_TTL,
+                CachePolicy::Identity,
                 RequestMode::Standard,
             )
             .await?;
         public_puuid(&account)
             .map(str::to_owned)
             .ok_or(Issue::NotFound)
+    }
+
+    pub async fn solo_rank(
+        &self,
+        platform: &str,
+        puuid: &str,
+        revision: u64,
+    ) -> Option<Option<Rank>> {
+        route(platform)?;
+        let rows = self.ranked_entries(platform, puuid, revision).await.ok()?;
+        rows.as_array()?;
+        Some(rank_for(&rows, "RANKED_SOLO_5x5"))
     }
 
     async fn ranked_entries(
@@ -652,7 +784,7 @@ impl Riot {
                 &["lol", "league", "v4", "entries", "by-puuid", puuid],
             ),
             revision,
-            PROFILE_TTL,
+            CachePolicy::Profile,
             RequestMode::Standard,
         )
         .await
@@ -665,6 +797,7 @@ impl Riot {
         count: usize,
         queue: Option<u64>,
         revision: u64,
+        known: &[Recent],
     ) -> MatchHistory {
         let mut history = MatchHistory::default();
         let mut ids = url(
@@ -680,33 +813,40 @@ impl Riot {
                 .append_pair("queue", &queue.to_string());
         }
         match self
-            .get(ids, revision, PROFILE_TTL, RequestMode::Standard)
+            .get(ids, revision, CachePolicy::Profile, RequestMode::Standard)
             .await
         {
             Ok(ids) => {
                 history.more = ids.as_array().is_some_and(|ids| ids.len() > count);
-                for id in ids
+                let requested = ids
                     .as_array()
                     .into_iter()
                     .flatten()
                     .filter_map(Value::as_str)
                     .take(count)
-                {
-                    let result = self.match_detail(region, id, revision).await;
-                    match result {
-                        Ok(data) => {
-                            let info = &data["info"];
-                            if let Some(mut record) = recent(info, puuid, id) {
-                                // Only the account page needs the entire scoreboard.
-                                if queue.is_none() {
-                                    record.participants = match_participants(info, puuid);
-                                    record.teams = match_teams(info, &record.participants);
-                                }
-                                history.matches.push(record);
-                            } else {
-                                history.issue = Some(Issue::Unavailable);
-                            }
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                let mut results = stream::iter(requested)
+                    .map(|id: String| async move {
+                        if let Some(record) = known
+                            .iter()
+                            .find(|r| r.id == id && r.participants.len() >= 10)
+                        {
+                            return Ok(record.clone());
                         }
+                        let data = self.match_detail(region, &id, revision).await?;
+                        let info = &data["info"];
+                        let mut record = recent(info, puuid, &id).ok_or(Issue::Unavailable)?;
+                        if queue.is_none() {
+                            record.participants = match_participants(info, puuid);
+                            record.teams = match_teams(info, &record.participants);
+                        }
+                        Ok(record)
+                    })
+                    .buffered(3);
+                while let Some(result) = results.next().await {
+                    match result {
+                        Ok(record) => history.matches.push(record),
                         Err(issue) => {
                             history.issue = Some(issue);
                             if !matches!(issue, Issue::NotFound | Issue::Unavailable) {
@@ -725,7 +865,7 @@ impl Riot {
         self.get(
             url(region, &["lol", "match", "v5", "matches", id]),
             revision,
-            MATCH_TTL,
+            CachePolicy::Match,
             RequestMode::Standard,
         )
         .await
@@ -896,9 +1036,11 @@ fn cs(stats: &Value) -> Option<u64> {
         .checked_add(stats["neutralMinionsKilled"].as_u64()?)
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MatchParticipant {
+    #[serde(skip)]
+    pub rank_id: Option<RankId>,
     is_me: bool,
     name: String,
     team_id: Option<u64>,
@@ -918,6 +1060,12 @@ pub struct MatchParticipant {
     trinket: Option<u64>,
 }
 
+#[derive(Clone)]
+pub enum RankId {
+    Local(String),
+    Riot(String),
+}
+
 impl MatchParticipant {
     pub fn new(player: &Value, stats: &Value, identity: &Value, is_me: bool) -> Self {
         let (name, tag) = crate::client::riot_id(identity);
@@ -926,6 +1074,10 @@ impl MatchParticipant {
             .filter(|&id| id > 0)
             .or_else(|| player["teamId"].as_u64());
         Self {
+            rank_id: identity["puuid"]
+                .as_str()
+                .filter(|id| valid_part(id, 128))
+                .map(|id| RankId::Local(id.to_owned())),
             is_me,
             name: if tag.is_empty() {
                 name
@@ -951,7 +1103,7 @@ impl MatchParticipant {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MatchTeam {
     team_id: u64,
@@ -1006,7 +1158,11 @@ fn match_participants(info: &Value, puuid: &str) -> Vec<MatchParticipant> {
         .as_array()
         .into_iter()
         .flatten()
-        .map(|p| MatchParticipant::new(p, p, p, p["puuid"] == puuid))
+        .map(|p| {
+            let mut player = MatchParticipant::new(p, p, p, p["puuid"] == puuid);
+            player.rank_id = public_puuid(p).map(|id| RankId::Riot(id.to_owned()));
+            player
+        })
         .collect()
 }
 
@@ -1035,7 +1191,7 @@ pub fn valid_part(value: &str, max: usize) -> bool {
 }
 
 #[cfg(windows)]
-fn crypt(data: &[u8], encrypt: bool) -> io::Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn crypt(data: &[u8], encrypt: bool) -> io::Result<Zeroizing<Vec<u8>>> {
     use std::{ptr, slice};
     use windows_sys::Win32::{
         Foundation::LocalFree,
@@ -1092,7 +1248,7 @@ fn crypt(data: &[u8], encrypt: bool) -> io::Result<Zeroizing<Vec<u8>>> {
 }
 
 #[cfg(not(windows))]
-fn crypt(_: &[u8], _: bool) -> io::Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn crypt(_: &[u8], _: bool) -> io::Result<Zeroizing<Vec<u8>>> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
@@ -1100,6 +1256,81 @@ fn crypt(_: &[u8], _: bool) -> io::Result<Zeroizing<Vec<u8>>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_match_requests_and_restart_need_one_http_response() {
+        use std::{io::Read, net::TcpListener};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = Url::parse(&format!(
+            "http://{}/fixture",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut buffer = [0; 4096];
+            let _ = socket.read(&mut buffer).unwrap();
+            let body = r#"{"info":{"participants":[{"championId":12}]}}"#;
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+        tauri::async_runtime::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("key");
+            let open = || {
+                Riot::new(
+                    Client::builder()
+                        .no_proxy()
+                        .timeout(Duration::from_secs(2))
+                        .build()
+                        .unwrap(),
+                    &path,
+                    crate::cache::Cache::open(dir.path()),
+                )
+            };
+            let api = open();
+            api.save(&path, Zeroizing::new("RGAPI-local-fixture".into()))
+                .await
+                .unwrap();
+            let get = || {
+                api.get(
+                    endpoint.clone(),
+                    1,
+                    CachePolicy::Match,
+                    RequestMode::Standard,
+                )
+            };
+            let results = futures_util::future::join_all((0..10).map(|_| get())).await;
+            assert!(results.iter().all(Result::is_ok));
+            server.join().unwrap();
+            drop(api);
+            let api = open();
+            let cached = api
+                .get(
+                    endpoint.clone(),
+                    0,
+                    CachePolicy::Match,
+                    RequestMode::Standard,
+                )
+                .await
+                .unwrap();
+            assert_eq!(cached["info"]["participants"][0]["championId"], 12);
+            api.save(&path, Zeroizing::new("RGAPI-different".into()))
+                .await
+                .unwrap();
+            assert_eq!(
+                api.get(endpoint, 0, CachePolicy::Match, RequestMode::Standard)
+                    .await,
+                Err(Issue::KeyChanged)
+            );
+        });
+    }
 
     #[test]
     fn riot_platform_and_clusters_are_validated() {

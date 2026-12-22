@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-opgg-score-history"
+description = "Enables the opgg_score_history command without any pre-configured scope."
+commands.allow = ["opgg_score_history"]
+
+[[permission]]
+identifier = "deny-opgg-score-history"
+description = "Denies the opgg_score_history command without any pre-configured scope."
+commands.deny = ["opgg_score_history"]

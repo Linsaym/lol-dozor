@@ -1,4 +1,6 @@
+mod cache;
 mod client;
+mod metrics;
 mod opgg;
 mod riot;
 
@@ -15,12 +17,95 @@ use zeroize::Zeroizing;
 
 const PREPARATION_LOG: &str = "preparation.jsonl";
 
+#[derive(Clone)]
+struct RankRequest {
+    account: client::AccountIdentity,
+    revision: u64,
+    ids: Vec<Option<riot::RankId>>,
+}
+
+#[derive(Default)]
+struct RankRequests {
+    next: u64,
+    entries: std::collections::BTreeMap<u64, RankRequest>,
+}
+
+impl RankRequests {
+    fn register(
+        &mut self,
+        game: &mut riot::Recent,
+        account: &client::AccountIdentity,
+        revision: u64,
+    ) {
+        if !game.participants.iter().any(|p| p.rank_id.is_some()) {
+            return;
+        }
+        self.next += 1;
+        game.rank_request = Some(self.next);
+        let ids = game
+            .participants
+            .iter_mut()
+            .map(|p| p.rank_id.take())
+            .collect();
+        self.entries.insert(
+            self.next,
+            RankRequest {
+                account: account.clone(),
+                revision,
+                ids,
+            },
+        );
+        if self.entries.len() > 64 {
+            self.entries.pop_first();
+        }
+    }
+}
+
+#[tauri::command]
+async fn match_ranks(
+    state: State<'_, Dozor>,
+    request_id: u64,
+) -> Result<HashMap<usize, Option<riot::Rank>>, riot::Issue> {
+    let request = state
+        .rank_requests
+        .lock()
+        .await
+        .entries
+        .get(&request_id)
+        .cloned()
+        .ok_or(riot::Issue::NotFound)?;
+    let mut local = Vec::new();
+    let mut ranks = HashMap::new();
+    for (index, id) in request.ids.into_iter().enumerate() {
+        match id {
+            Some(riot::RankId::Local(id)) => local.push((index, id)),
+            Some(riot::RankId::Riot(id)) => {
+                if let Some(rank) = state
+                    .riot
+                    .solo_rank(&request.account.platform, &id, request.revision)
+                    .await
+                {
+                    ranks.insert(index, rank);
+                }
+            }
+            None => {}
+        }
+    }
+    ranks.extend(client::local_ranks(&state.local, &request.account, &local, &state.cache).await);
+    Ok(ranks)
+}
+
 struct Dozor {
+    rank_requests: Mutex<RankRequests>,
     local: Client,
     riot: riot::Riot,
     opgg: Mutex<opgg::Opgg>,
     key_path: PathBuf,
     current: Mutex<client::Snapshot>,
+    polling: Mutex<()>,
+    game_changed: watch::Sender<()>,
+    cache: cache::Cache,
+    month_queue: Mutex<()>,
     history_queue: Mutex<()>,
     preparation: watch::Sender<client::PreparationSettings>,
 }
@@ -53,9 +138,28 @@ fn show_preparation_log(app: AppHandle) -> Result<(), riot::Issue> {
 
 #[tauri::command]
 async fn client_snapshot(state: State<'_, Dozor>) -> Result<serde_json::Value, riot::Issue> {
+    let _poll = state.polling.lock().await;
+    metrics::report();
+    let _timer = metrics::SNAPSHOT.start();
+    let previous = state.current.lock().await.clone();
+    let next = client::snapshot(&state.local, &previous).await;
+    let result = serde_json::to_value(&next).map_err(|_| riot::Issue::Unavailable);
+    let game_changed = previous.game.as_ref().map(|g| &g.id) != next.game.as_ref().map(|g| &g.id);
+    let completed = next.post_game.as_ref().is_some_and(|game| {
+        previous
+            .post_game
+            .as_ref()
+            .is_none_or(|old| game.game_id != old.game_id)
+    });
+    if completed {
+        state.riot.invalidate_profiles().await;
+    }
     let mut current = state.current.lock().await;
-    *current = client::snapshot(&state.local, &current).await;
-    serde_json::to_value(&*current).map_err(|_| riot::Issue::Unavailable)
+    *current = next;
+    if game_changed {
+        state.game_changed.send_replace(());
+    }
+    result
 }
 
 #[tauri::command]
@@ -79,7 +183,9 @@ async fn scout_ranks(
     state: State<'_, Dozor>,
     game_id: String,
     revision: u64,
+    progress: tauri::ipc::Channel<(String, riot::ScoutRank)>,
 ) -> Result<HashMap<String, riot::ScoutRank>, riot::Issue> {
+    let mut changed = state.game_changed.subscribe();
     let (platform, game, account) = {
         let current = state.current.lock().await;
         let game = current
@@ -93,10 +199,79 @@ async fn scout_ranks(
             current.account_identity.clone(),
         )
     };
-    state
+    let job = state
         .riot
-        .scout_ranks(&platform, &game, account.as_ref(), revision)
+        .scout_ranks(&platform, &game, account.as_ref(), revision, &progress);
+    futures_util::pin_mut!(job);
+    match futures_util::future::select(job, Box::pin(changed.changed())).await {
+        futures_util::future::Either::Left((result, _)) => result,
+        futures_util::future::Either::Right(_) => Err(riot::Issue::NotFound),
+    }
+}
+
+#[tauri::command]
+async fn post_game_details(
+    state: State<'_, Dozor>,
+    game_id: u64,
+) -> Result<riot::Recent, riot::Issue> {
+    let account = {
+        let current = state.current.lock().await;
+        current
+            .post_game
+            .as_ref()
+            .filter(|g| g.game_id == game_id)
+            .ok_or(riot::Issue::NotFound)?;
+        current
+            .account_identity
+            .clone()
+            .ok_or(riot::Issue::NotFound)?
+    };
+    let mut game = client::post_game_details(&state.local, &account, game_id, &state.cache)
         .await
+        .ok_or(riot::Issue::NotFound)?;
+    state
+        .rank_requests
+        .lock()
+        .await
+        .register(&mut game, &account, 0);
+    Ok(game)
+}
+
+#[tauri::command]
+async fn opgg_score_history(
+    state: State<'_, Dozor>,
+    account: client::AccountIdentity,
+    latest: bool,
+) -> Result<Vec<opgg::Game>, riot::Issue> {
+    tokio::time::timeout(Duration::from_secs(9), async {
+        state
+            .opgg
+            .lock()
+            .await
+            .score_history(&account, latest)
+            .await
+    })
+    .await
+    .map_err(|_| riot::Issue::Unavailable)?
+}
+
+#[tauri::command]
+async fn opgg_scores(
+    state: State<'_, Dozor>,
+    platform: String,
+    game_id: String,
+    created_at: String,
+) -> Result<Vec<opgg::Score>, riot::Issue> {
+    tokio::time::timeout(Duration::from_secs(7), async {
+        state
+            .opgg
+            .lock()
+            .await
+            .scores(&platform, &game_id, &created_at)
+            .await
+    })
+    .await
+    .map_err(|_| riot::Issue::Unavailable)?
 }
 
 #[tauri::command]
@@ -132,7 +307,25 @@ async fn opgg_draft(
     state: State<'_, Dozor>,
     query: opgg::DraftQuery,
 ) -> Result<opgg::DraftData, riot::Issue> {
-    state.opgg.lock().await.draft(query).await
+    let key = query.pair_key();
+    if let Some(key) = key
+        && let Some(data) = state.cache.read(key).await
+        && let Ok(rows) = serde_json::from_value(data)
+    {
+        return Ok(opgg::DraftData::Pairs(rows));
+    }
+    let result = state.opgg.lock().await.draft(query).await?;
+    if let Some(key) = key
+        && let opgg::DraftData::Pairs(rows) = &result
+        && !rows.is_empty()
+        && let Ok(data) = serde_json::to_value(rows)
+    {
+        state
+            .cache
+            .save(key, data, Duration::from_secs(12 * 3600))
+            .await;
+    }
+    Ok(result)
 }
 
 #[tauri::command]
@@ -140,7 +333,23 @@ async fn opgg_matchup(
     state: State<'_, Dozor>,
     query: opgg::Matchup,
 ) -> Result<opgg::Guide, riot::Issue> {
-    state.opgg.lock().await.guide(query).await
+    let key = cache::key(
+        b"guide-v1",
+        &serde_json::to_string(&query).map_err(|_| riot::Issue::Unavailable)?,
+    );
+    if let Some(data) = state.cache.read(key).await
+        && let Ok(guide) = serde_json::from_value(data)
+    {
+        return Ok(guide);
+    }
+    let guide = state.opgg.lock().await.guide(query).await?;
+    if let Ok(data) = serde_json::to_value(&guide) {
+        state
+            .cache
+            .save(key, data, Duration::from_secs(12 * 3600))
+            .await;
+    }
+    Ok(guide)
 }
 
 #[tauri::command]
@@ -153,6 +362,7 @@ async fn player_stats(
 ) -> Result<riot::MatchHistory, riot::Issue> {
     // Finish one card before starting another, then recheck the active game.
     let _turn = state.history_queue.lock().await;
+    let mut changed = state.game_changed.subscribe();
     let (platform, player, queue_id) = {
         let current = state.current.lock().await;
         let game = current
@@ -166,9 +376,27 @@ async fn player_stats(
             .ok_or(riot::Issue::NotFound)?;
         (current.platform.clone(), player.clone(), game.queue_id)
     };
+    let job = state
+        .riot
+        .scout_history(&platform, &player, queue_id, revision, full);
+    futures_util::pin_mut!(job);
+    match futures_util::future::select(job, Box::pin(changed.changed())).await {
+        futures_util::future::Either::Left((result, _)) => result,
+        futures_util::future::Either::Right(_) => Err(riot::Issue::NotFound),
+    }
+}
+
+#[tauri::command]
+async fn month_history(
+    progress: tauri::ipc::Channel<serde_json::Value>,
+    state: State<'_, Dozor>,
+    account: client::AccountIdentity,
+    revision: u64,
+) -> Result<riot::month::History, riot::Issue> {
+    let _guard = state.month_queue.lock().await;
     state
         .riot
-        .scout_history(&platform, &player, queue_id, revision, full)
+        .month_history(&state.local, &account, revision, &progress)
         .await
 }
 
@@ -179,14 +407,20 @@ async fn account_profile(
     game_name: String,
     tag_line: String,
     revision: u64,
+    progress: tauri::ipc::Channel<serde_json::Value>,
 ) -> Result<riot::Profile, riot::Issue> {
     let account = client::AccountIdentity {
         platform,
         game_name,
         tag_line,
     };
-    let profile = client::account_profile(&state.local, &account).await;
-    state.riot.profile(&account, revision, profile).await
+    let profile = client::account_profile(&state.local, &account, &state.cache, &progress).await;
+    let mut profile = state.riot.profile(&account, revision, profile).await?;
+    let mut requests = state.rank_requests.lock().await;
+    for game in &mut profile.history.matches {
+        requests.register(game, &account, revision);
+    }
+    Ok(profile)
 }
 
 #[tauri::command]
@@ -299,13 +533,19 @@ pub fn run() {
                 settings,
                 data_dir.join(PREPARATION_LOG),
             ));
+            let cache = cache::Cache::open(&data_dir);
             app.manage(Dozor {
+                polling: Mutex::default(),
+                game_changed: watch::channel(()).0,
+                cache: cache.clone(),
                 local,
                 opgg: Mutex::new(opgg::Opgg::new(remote.clone())),
-                riot: riot::Riot::new(remote, &key_path),
+                riot: riot::Riot::new(remote, &key_path, cache),
                 key_path,
                 current: Mutex::default(),
+                month_queue: Mutex::default(),
                 history_queue: Mutex::default(),
+                rank_requests: Mutex::default(),
                 preparation,
             });
             Ok(())
@@ -318,10 +558,15 @@ pub fn run() {
             save_key,
             check_key,
             scout_ranks,
+            post_game_details,
+            match_ranks,
+            opgg_score_history,
+            opgg_scores,
             opgg_rank,
             opgg_matchup,
             opgg_draft,
             player_stats,
+            month_history,
             account_profile,
             owned_champions,
             open_reference
@@ -333,6 +578,22 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn main_window_permits_post_game_requests() {
+        let main: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/main.json")).unwrap();
+        let permissions = main["permissions"].as_array().unwrap();
+        for command in [
+            "match_ranks",
+            "post_game_details",
+            "opgg_score_history",
+            "opgg_scores",
+        ] {
+            let permission = format!("allow-{}", command.replace('_', "-"));
+            assert!(permissions.iter().any(|p| p == &permission), "{permission}");
+        }
+    }
 
     #[test]
     fn opener_allows_only_expected_https_destinations() {

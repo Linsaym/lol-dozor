@@ -4,13 +4,8 @@ import type { Catalog, Champion } from "./catalog";
 import { normalizeRole, type DraftState, type Position } from "./game";
 import { draftProfiles } from "./draft-data";
 
-export const lanes = {
-  TOP: "top",
-  JUNGLE: "jungle",
-  MIDDLE: "mid",
-  BOTTOM: "adc",
-  UTILITY: "support",
-} as const;
+import { lanes, cachedPairs } from "./analysis-cache";
+export { lanes };
 export type MetaRow = {
   name: string;
   games: number;
@@ -135,11 +130,54 @@ function demoMeta(role: Position): MetaRow[] {
   }));
 }
 
+const day = 86_400_000;
+type CachedMeta = { rows: MetaRow[]; expires: number; patch: string };
+const pendingMeta = new Map<string, Promise<CachedMeta>>();
+
+async function dailyMeta(role: Position, patch: string) {
+  const storageKey = "dozor.meta." + role;
+  try {
+    const saved: CachedMeta = JSON.parse(
+      localStorage.getItem(storageKey) ?? "null",
+    );
+    if (
+      saved?.patch === patch &&
+      saved.expires > Date.now() &&
+      Array.isArray(saved.rows) &&
+      saved.rows.length
+    )
+      return saved;
+  } catch {
+    /* Ignore damaged or unavailable storage. */
+  }
+  const key = storageKey + "/" + patch;
+  const pending = pendingMeta.get(key);
+  if (pending) return pending;
+  const request = invoke<MetaRow[]>("opgg_draft", {
+    query: { kind: "meta", position: lanes[role], patch },
+  })
+    .then((rows) => {
+      const entry = { rows, patch, expires: Date.now() + day };
+      if (rows.length) {
+        try {
+          localStorage.setItem(storageKey, JSON.stringify(entry));
+        } catch {
+          /* Storage is optional. */
+        }
+      }
+      return entry;
+    })
+    .finally(() => pendingMeta.delete(key));
+  pendingMeta.set(key, request);
+  return request;
+}
+
 export function useMeta(catalog: Catalog, role: Position | "", demo: boolean) {
   const [attempt, retry] = useState(0);
   const [result, setResult] = useState<{
     key: string;
     rows: MetaRow[];
+    expires?: number;
     failed: boolean;
   }>();
   const patch = catalog.patch;
@@ -147,11 +185,15 @@ export function useMeta(catalog: Catalog, role: Position | "", demo: boolean) {
   useEffect(() => {
     if (!role || demo) return;
     let active = true;
-    void invoke<MetaRow[]>("opgg_draft", {
-      query: { kind: "meta", position: lanes[role], patch },
-    }).then(
-      (rows) => {
-        if (active) setResult({ key, rows, failed: false });
+    let timer: number | undefined;
+    void dailyMeta(role, patch).then(
+      ({ rows, expires }) => {
+        if (!active) return;
+        setResult({ key, rows, expires, failed: false });
+        timer = window.setTimeout(
+          () => retry((a) => a + 1),
+          expires - Date.now(),
+        );
       },
       () => {
         if (active) setResult({ key, rows: [], failed: true });
@@ -159,6 +201,7 @@ export function useMeta(catalog: Catalog, role: Position | "", demo: boolean) {
     );
     return () => {
       active = false;
+      window.clearTimeout(timer);
     };
   }, [key, role, patch, demo]);
   const current = result?.key === key ? result : undefined;
@@ -168,6 +211,7 @@ export function useMeta(catalog: Catalog, role: Position | "", demo: boolean) {
   );
   return {
     rows,
+    expires: current?.expires ?? 0,
     loading: Boolean(role && !demo && !current),
     failed: !!current?.failed || Boolean(current && !rows.length),
     retry: () => retry((a) => a + 1),
@@ -234,7 +278,9 @@ export function useDraftStats(
       for (const query of work) {
         if (!active) return;
         try {
-          const rows = await invoke<PairStat[]>("opgg_draft", { query });
+          const rows =
+            cachedPairs(query) ??
+            (await invoke<PairStat[]>("opgg_draft", { query }));
           state =
             query.kind === "counters"
               ? { ...state, counters: rows }

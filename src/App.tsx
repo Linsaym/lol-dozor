@@ -24,7 +24,11 @@ import {
   Unplug,
   UserRound,
 } from "lucide-react";
-import Account, { AccountSettings, savedAccount } from "./Account";
+import Account, {
+  FinishedGame,
+  AccountSettings,
+  savedAccount,
+} from "./Account";
 import Analytics, {
   MatchReport,
   Portrait,
@@ -39,7 +43,9 @@ import {
   type Catalog,
 } from "./catalog";
 import { demoMatch, demoStats } from "./demo";
+import { Mains, type ProfileSource } from "./Mains";
 import { ChampionPicker } from "./Draft";
+import { MatchDraft } from "./MatchDraft";
 import MetaPage from "./MetaPage";
 import {
   checkKey,
@@ -338,6 +344,7 @@ function PreparationControls({
 }
 
 function Overview({
+  source,
   phase,
   connected,
   account,
@@ -350,6 +357,7 @@ function Overview({
   onAnalytics,
   onPreparation,
 }: {
+  source: ProfileSource;
   phase: string;
   connected: boolean;
   account: string;
@@ -425,6 +433,7 @@ function Overview({
           ) : null}
         </div>
       </section>
+      <Mains catalog={catalog} source={source} />
       <PreparationControls
         catalog={catalog}
         settings={preparation}
@@ -723,19 +732,22 @@ export default function App() {
     );
   const postGame = demo ? null : (snapshot?.postGame ?? null);
   const [metaRole, setMetaRole] = useState<Position>("MIDDLE");
-  const stage = game
-    ? `match:${gameId}`
-    : matchLoading
-      ? "match:loading"
-      : ending
-        ? "postgame"
-        : "idle";
+  const selecting = !demo && snapshot?.phase === "ChampSelect";
+  const stage = selecting
+    ? "select"
+    : game
+      ? `match:${gameId}`
+      : matchLoading
+        ? "match:loading"
+        : ending
+          ? "postgame"
+          : "idle";
   const page =
     navigation?.page === "settings" ||
     navigation?.page === "account" ||
     navigation?.stage === stage
       ? navigation.page
-      : game || matchLoading || ending
+      : selecting || game || matchLoading || ending
         ? "analytics"
         : "overview";
   useEffect(() => {
@@ -976,6 +988,12 @@ export default function App() {
             />
           ) : page === "overview" ? (
             <Overview
+              source={{
+                identity: account,
+                revision: key.revision,
+                lastGameId: postGame?.gameId,
+                local: sameAccount(account, detectedAccount),
+              }}
               phase={phase}
               connected={Boolean(snapshot?.connected)}
               account={snapshot?.account ?? ""}
@@ -988,6 +1006,16 @@ export default function App() {
               onAnalytics={() => jump("analytics")}
               onPreparation={updatePreparation}
             />
+          ) : selecting ? (
+            snapshot.draft ? (
+              <MatchDraft
+                key={snapshot.draftContext + "/" + snapshot.draft.role}
+                draft={snapshot.draft}
+                catalog={visibleCatalog}
+              />
+            ) : (
+              <p role="status">Загружаем выбор чемпионов…</p>
+            )
           ) : game ? (
             <Analytics
               key={demo ? "demo" : game.id}
@@ -1009,6 +1037,14 @@ export default function App() {
               onRetry={live.retry}
               onSettings={() => jump("settings")}
               reference={matchReference}
+            />
+          ) : postGame && !postGame.invalid && detectedAccount ? (
+            <FinishedGame
+              key={JSON.stringify([detectedAccount, postGame.gameId])}
+              result={postGame}
+              onLink={handleLink}
+              identity={detectedAccount}
+              catalog={catalog}
             />
           ) : ending || postGame ? (
             <MatchReport result={postGame} catalog={catalog} />

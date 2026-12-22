@@ -1,3 +1,4 @@
+import "./test-dialog";
 import "@testing-library/jest-dom/vitest";
 import {
   act,
@@ -12,24 +13,16 @@ import App from "./App";
 import { demoCatalog } from "./catalog";
 import { demoDraft, demoMatch, demoStats } from "./demo";
 import Draft from "./Draft";
-import { profileUrl } from "./game";
+import { profileUrl, type AccountMatch } from "./game";
+import { useOpScores } from "./useOpScores";
+import { renderHook, waitFor } from "@testing-library/react";
 
 const ipc = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({
   isTauri: () => true,
   invoke: ipc.invoke,
+  Channel: class {},
 }));
-
-if (!HTMLDialogElement.prototype.showModal) {
-  Object.assign(HTMLDialogElement.prototype, {
-    showModal(this: HTMLDialogElement) {
-      this.open = true;
-    },
-    close(this: HTMLDialogElement) {
-      this.open = false;
-    },
-  });
-}
 
 beforeEach(() => {
   localStorage.clear();
@@ -604,6 +597,8 @@ test("loads the saved account with the League client closed", async () => {
       return { connected: false, phase: "Disconnected", game: null };
     if (command === "key_status") return { configured: true, revision: 3 };
     if (command === "set_preparation" || command === "open_reference") return;
+    if (command === "match_ranks")
+      return { 0: null, 1: { tier: "EMERALD", division: "II", lp: 42 } };
     if (command === "account_profile")
       return {
         solo: null,
@@ -613,6 +608,7 @@ test("loads the saved account with the League client closed", async () => {
           matches: [
             {
               id: "EUW1_1",
+              rankRequest: 12,
               startedAt: Date.UTC(2026, 6, 1, 12),
               durationSeconds: 1680,
               queueId: 440,
@@ -771,6 +767,11 @@ test("loads the saved account with the League client closed", async () => {
     .getAllByRole("table")
     .map((table) => within(table));
   expect(ours.getByText("Тестовый Игрок#TEST")).toBeVisible();
+  expect(await ours.findByText("Изумруд II")).toBeVisible();
+  expect(
+    ours.getByTitle("Соло/дуо · 42 LP").querySelector("img"),
+  ).toHaveAttribute("src", "/ranks/emerald.webp");
+  expect(theirs.getByText("Без ранга")).toBeVisible();
   expect(ours.getByText("24 000")).toBeVisible();
   expect(ours.getByText("18 500")).toBeVisible();
   expect(ours.getByText("13 700")).toBeVisible();
@@ -807,6 +808,7 @@ test("loads the saved account with the League client closed", async () => {
     ipc.invoke.mock.calls.filter(([cmd]) => cmd === "account_profile"),
   ).toHaveLength(1);
   expect(ipc.invoke).toHaveBeenCalledWith("account_profile", {
+    progress: expect.anything(),
     ...identity,
     revision: 3,
   });
@@ -999,7 +1001,7 @@ test("keeps the first five games visible while waiting and after a failed second
   expect(screen.getByLabelText("Мастерство 18")).toBeVisible();
 });
 
-test("keeps the overview during champion select and opens the active match", async () => {
+test("shows lane meta during champion select and opens the active match", async () => {
   vi.useFakeTimers();
   const fixture = {
     connected: true,
@@ -1035,9 +1037,11 @@ test("keeps the overview during champion select and opens the active match", asy
   expect(overview).toBeVisible();
   await act(async () => vi.advanceTimersByTimeAsync(2500));
   expect(screen.getByText("Выбор чемпионов", { exact: true })).toBeVisible();
-  expect(overview).toBeVisible();
+  expect(screen.getByRole("heading", { name: "Мета" })).toBeVisible();
   expect(screen.queryByRole("button", { name: "Драфт" })).toBeNull();
-  expect(ipc.invoke).not.toHaveBeenCalledWith("opgg_draft", expect.anything());
+  expect(ipc.invoke).toHaveBeenCalledWith("opgg_draft", {
+    query: expect.objectContaining({ kind: "meta", position: "top" }),
+  });
   await act(async () => vi.advanceTimersByTimeAsync(900));
   expect(
     screen.getByRole("heading", { level: 1, name: "Текущий матч" }),
@@ -1078,6 +1082,7 @@ test("uses the connected account without a key and can save the Riot ID for late
     await screen.findByRole("heading", { name: "История игр" }),
   ).toBeVisible();
   expect(ipc.invoke).toHaveBeenCalledWith("account_profile", {
+    progress: expect.anything(),
     ...account,
     revision: 0,
   });
@@ -1168,4 +1173,346 @@ test("replaces the live view with the local result and LP for the finished match
     "player_stats",
     expect.anything(),
   );
+});
+
+function scoreFixture() {
+  const accountIdentity = { platform: "ru", gameName: "Test", tagLine: "RU1" };
+  const participants = Array.from({ length: 10 }, (_, i) => ({
+    championId: i + 1,
+    teamId: i < 5 ? 100 : 200,
+    isMe: i === 0,
+    win: i < 5,
+    kills: i,
+    deaths: 3,
+    assists: 5,
+    items: [],
+    name: "Player" + i,
+  }));
+  const rows = participants
+    .map((p, i) => ({
+      champion: p.championId,
+      team: p.teamId,
+      kills: i,
+      deaths: 3,
+      assists: 5,
+      score: 9 - i / 2,
+      rank: i + 1,
+    }))
+    .reverse();
+  return { accountIdentity, participants, rows };
+}
+
+test("fetches history once and refines the place to ACE only when opened", async () => {
+  const { accountIdentity, participants, rows } = scoreFixture();
+  const matches = [0, 5, 1].map((me, i) => ({
+    ...participants[me],
+    id: "RU_" + i,
+    queueId: 420,
+    startedAt: 1700000000000 - i * 3600000,
+    durationSeconds: 1715,
+    participants: participants.map((p, j) => ({ ...p, isMe: j === me })),
+  }));
+  ipc.invoke.mockImplementation(async (command: string) => {
+    if (command === "client_snapshot")
+      return {
+        connected: true,
+        phase: "None",
+        game: null,
+        platform: "ru",
+        accountIdentity,
+        account: "Test#RU1",
+      };
+    if (command === "key_status") return { configured: false, revision: 0 };
+    if (command === "account_profile")
+      return { solo: null, flex: null, history: { matches } };
+    if (command === "opgg_score_history")
+      return matches.map((m) => ({
+        id: m.id,
+        createdAt: new Date(m.startedAt + 1716000).toISOString(),
+        duration: 1716,
+        personal: rows.find((r) => r.champion === m.championId),
+      }));
+    if (command === "opgg_scores") return rows;
+  });
+  render(<App />);
+  await act(async () => {});
+  fireEvent.click(screen.getByRole("button", { name: "Аккаунт" }));
+  const history = within(
+    await screen.findByRole("region", { name: "История игр" }),
+  );
+  expect(history.queryByRole("checkbox")).toBeNull();
+  expect(ipc.invoke).not.toHaveBeenCalledWith("opgg_scores", expect.anything());
+  const [first, second, third] = history
+    .getAllByRole("listitem")
+    .map((row) => within(row));
+  expect(await third.findByText("2nd")).toBeVisible();
+  expect(first.getByText("MVP").parentElement).toHaveTextContent("9.00");
+  expect(second.getByText("6th").parentElement).toHaveTextContent("6.50");
+  expect(ipc.invoke).not.toHaveBeenCalledWith("opgg_scores", expect.anything());
+  fireEvent.click(second.getByRole("button"));
+  expect(await screen.findAllByText("ACE")).toHaveLength(2);
+  fireEvent.click(screen.getByText("Назад к истории"));
+  expect(await screen.findByText("ACE")).toBeVisible();
+  cleanup();
+  render(<App />);
+  await act(async () => {});
+  fireEvent.click(screen.getByRole("button", { name: "Аккаунт" }));
+  fireEvent.click(await screen.findByText("ACE"));
+  expect(await screen.findAllByText("ACE")).toHaveLength(2);
+  expect(
+    ipc.invoke.mock.calls
+      .filter(([cmd]) => cmd.startsWith("opgg_score"))
+      .map(([cmd]) => cmd),
+  ).toEqual(["opgg_score_history", "opgg_scores"]);
+});
+test("loads postgame teams before scores, checks every player and preserves LP", async () => {
+  const { accountIdentity, participants, rows } = scoreFixture();
+  participants[1].name = "Copper Fang#RU1";
+  let mismatch = false;
+  ipc.invoke.mockImplementation(async (command: string) => {
+    if (command === "client_snapshot")
+      return {
+        connected: true,
+        phase: "EndOfGame",
+        game: null,
+        platform: "ru",
+        accountIdentity,
+        account: "Test#RU1",
+        postGame: {
+          gameId: 42,
+          win: true,
+          lpDelta: 23,
+          performance: { items: [], kda: null, cs: null },
+        },
+      };
+    if (command === "key_status") return { configured: false, revision: 0 };
+    if (command === "post_game_details")
+      return {
+        id: "RU_42",
+        win: true,
+        queueId: 420,
+        startedAt: 1700000180000,
+        durationSeconds: 1500,
+        participants,
+        items: [],
+        championId: 1,
+      };
+    if (command === "opgg_score_history")
+      return [
+        {
+          id: "id",
+          createdAt: new Date(1700000000000).toISOString(),
+          duration: 1501,
+          personal: rows[rows.length - 1],
+        },
+      ];
+    if (command === "opgg_scores")
+      return mismatch ? [{ ...rows[0], kills: 99 }, ...rows.slice(1)] : rows;
+  });
+  render(<App />);
+  await screen.findByText("Графики");
+  expect(screen.getAllByRole("table")).toHaveLength(2);
+  expect(screen.getByText("+23 LP")).toBeVisible();
+  fireEvent.click(screen.getByRole("link", { name: "Copper Fang#RU1" }));
+  expect(ipc.invoke).toHaveBeenCalledWith("open_reference", {
+    url: "https://www.leagueofgraphs.com/ru/summoner/ru/Copper+Fang-RU1",
+  });
+  expect(screen.queryByText("Назад к истории")).toBeNull();
+  expect(screen.queryByRole("checkbox", { name: /Оценки OP.GG/ })).toBeNull();
+  expect(await screen.findAllByText("MVP")).toHaveLength(2);
+  expect(screen.getByText("ACE")).toBeVisible();
+  expect(screen.getByText("2nd")).toBeVisible();
+  cleanup();
+  localStorage.clear();
+  mismatch = true;
+  render(<App />);
+  expect(await screen.findByText("MVP")).toBeVisible();
+  expect(screen.queryByText("ACE")).toBeNull();
+  expect(screen.queryByText("Загрузка…")).toBeNull();
+  fireEvent.click(screen.getByText("Графики"));
+  expect(screen.getByRole("link", { name: "Copper Fang#RU1" })).toBeVisible();
+  expect(
+    screen.getByRole("region", { name: "Сравнение игроков" }),
+  ).toBeVisible();
+});
+
+test("uses the end-of-game scoreboard when League history is unavailable and refreshes missing scores on demand", async () => {
+  const { accountIdentity, participants, rows } = scoreFixture();
+  let indexed = false;
+  ipc.invoke.mockImplementation(async (command: string) => {
+    if (command === "client_snapshot")
+      return {
+        connected: true,
+        phase: "EndOfGame",
+        game: null,
+        platform: "ru",
+        accountIdentity,
+        account: "Test#RU1",
+        postGame: {
+          gameId: 75,
+          championId: 1,
+          win: true,
+          lpDelta: 18,
+          participants,
+          durationSeconds: 1503,
+          performance: {
+            items: [],
+            cs: 209,
+            kda: { kills: 0, deaths: 3, assists: 5 },
+          },
+        },
+      };
+    if (command === "key_status") return { configured: false, revision: 0 };
+    if (command === "post_game_details") throw new Error("not indexed");
+    if (command === "opgg_score_history")
+      return indexed
+        ? [
+            {
+              id: "game75",
+              createdAt: new Date(Date.now() - 1503000).toISOString(),
+              duration: 1503,
+              personal: rows[9],
+            },
+          ]
+        : [];
+    if (command === "opgg_scores") return rows;
+  });
+  render(<App />);
+  const refresh = await screen.findByRole("button", {
+    name: /Матч не найден в истории OP.GG/,
+  });
+  expect(screen.getAllByRole("table")).toHaveLength(2);
+  expect(screen.getByText("+18 LP")).toBeVisible();
+  expect(screen.queryByText("MVP")).toBeNull();
+  const timers = vi.spyOn(window, "setTimeout");
+  fireEvent.click(refresh);
+  await screen.findByRole("button", { name: /Матч не найден в истории OP.GG/ });
+  const retry = timers.mock.calls.find(([, delay]) => delay === 15000)?.[0];
+  timers.mockRestore();
+  indexed = true;
+  expect(retry).toBeTypeOf("function");
+  await act(async () => {
+    if (typeof retry === "function") retry();
+  });
+  expect(await screen.findAllByText("MVP")).toHaveLength(2);
+  expect(screen.getByText("ACE")).toBeVisible();
+});
+
+test.each(["latest", "participant"])(
+  "checks only the owner for OP scores even when available via %s",
+  async (source) => {
+    const { accountIdentity, participants, rows } = scoreFixture();
+    participants[1].name = "Other Player#RU1";
+    const match = {
+      id: "RU_990",
+      participants,
+      startedAt: 1700000000000,
+      durationSeconds: 2450,
+    } as unknown as AccountMatch;
+    const owner = { ...accountIdentity, gameName: "Recent" + source };
+    ipc.invoke.mockImplementation(async (command: string, args) => {
+      if (command === "opgg_score_history") {
+        const other = args.account.gameName === "Other Player";
+        if (!other && (!args.latest || source === "participant")) return [];
+        return [
+          {
+            id: "recent",
+            duration: 2450,
+            createdAt: new Date(1700002450000).toISOString(),
+            personal: rows[other ? 8 : 9],
+          },
+        ];
+      }
+      if (command === "opgg_scores") return rows;
+    });
+    const { result } = renderHook(() => useOpScores(owner, match, false));
+    await waitFor(() => expect(result.current.done).toBe(true));
+    if (source === "latest") {
+      expect(result.current.personalScores?.size).toBe(10);
+      expect(
+        result.current.personalScores?.get(match.participants![0])?.rank,
+      ).toBe(1);
+    } else {
+      expect(result.current.message).toMatch(/Матч не найден/);
+    }
+    expect(
+      ipc.invoke.mock.calls.filter(([cmd]) => cmd === "opgg_score_history"),
+    ).toHaveLength(2);
+    expect(ipc.invoke).not.toHaveBeenCalledWith(
+      "opgg_score_history",
+      expect.objectContaining({
+        account: expect.objectContaining({ gameName: "Other Player" }),
+      }),
+    );
+  },
+);
+
+test("shares profile requests, forwards previews and separates new games", async () => {
+  const { getAccountProfile } = await import("./game");
+  const id = { platform: "ru", gameName: "Cache", tagLine: "test" };
+  const preview = vi.fn();
+  const second = vi.fn();
+  const profile = {
+    history: { matches: [], issue: null },
+    solo: null,
+    flex: null,
+    rankIssue: null,
+  };
+  ipc.invoke.mockResolvedValue(profile);
+  const a = getAccountProfile(id, 0, preview, 1);
+  const b = getAccountProfile(id, 0, second, 1);
+  expect(ipc.invoke).toHaveBeenCalledTimes(1);
+  const channel = ipc.invoke.mock.calls[0][1].progress;
+  channel.onmessage(profile);
+  expect(preview).toHaveBeenCalledWith(profile);
+  expect(second).toHaveBeenCalledWith(profile);
+  const c = getAccountProfile(id, 0, preview, 2);
+  expect(ipc.invoke).toHaveBeenCalledTimes(2);
+  await Promise.all([a, b, c]);
+  channel.onmessage(profile);
+  expect(preview).toHaveBeenCalledTimes(1);
+});
+
+test("mains combine actual game counts, persist and toggle without reloading history", async () => {
+  ipc.invoke.mockImplementation(async (command: string) => {
+    if (command === "client_snapshot")
+      return {
+        connected: true,
+        phase: "None",
+        accountIdentity: { platform: "ru", gameName: "Main", tagLine: "RU" },
+        game: null,
+      };
+    if (command === "key_status") return { configured: false, revision: 0 };
+    if (command === "month_history")
+      return {
+        complete: false,
+        games: {
+          a: { championId: 266, win: true },
+          b: { championId: 266, win: true },
+          c: { championId: 103, win: false },
+          d: { championId: 1, win: false },
+        },
+      };
+  });
+  const { unmount } = render(<App />);
+  const panel = () => within(screen.getByRole("region", { name: "Мои мейны" }));
+  fireEvent.click(panel().getByText("Добавить мейнов"));
+  const pick = (name: string) =>
+    fireEvent.click(within(screen.getByRole("dialog")).getByText(name));
+  pick("Атрокс");
+  pick("Ари");
+  pick("Готово");
+  expect(await panel().findByText("67%")).toBeVisible();
+  expect(panel().getByText("3")).toBeVisible();
+  expect(panel().getByText("История неполная")).toBeVisible();
+  fireEvent.click(panel().getByText("Изменить список"));
+  pick("Ари");
+  pick("Готово");
+  expect(panel().getByText("100%")).toBeVisible();
+  expect(
+    ipc.invoke.mock.calls.filter(([cmd]) => cmd === "month_history"),
+  ).toHaveLength(1);
+  unmount();
+  render(<App />);
+  expect(await panel().findByText("100%")).toBeVisible();
 });

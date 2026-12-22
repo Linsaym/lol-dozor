@@ -42,12 +42,22 @@ pub async fn owned_champions(client: &Client, expected: &AccountIdentity) -> Opt
     still_logged_in(client, &lock, &me).await.then_some(owned)
 }
 
-pub async fn account_profile(client: &Client, expected: &AccountIdentity) -> Profile {
+pub async fn account_profile(
+    client: &Client,
+    expected: &AccountIdentity,
+    cache: &crate::cache::Cache,
+    progress: &tauri::ipc::Channel<Value>,
+) -> Profile {
     let mut profile = Profile::default();
     let Some((lock, me)) = login(client, expected).await else {
         return profile;
     };
-    if let Some(data) = lcu(client, &lock, "/lol-ranked/v1/current-ranked-stats").await
+    let (ranked, history) = futures_util::future::join(
+        lcu(client, &lock, "/lol-ranked/v1/current-ranked-stats"),
+        lcu(client, &lock, HISTORY),
+    )
+    .await;
+    if let Some(data) = ranked
         && let Some(queues) = data["queueMap"].as_object()
         && (queues.contains_key("RANKED_SOLO_5x5") || queues.contains_key("RANKED_FLEX_SR"))
     {
@@ -56,7 +66,7 @@ pub async fn account_profile(client: &Client, expected: &AccountIdentity) -> Pro
         profile.rank_issue = None;
     }
 
-    if let Some(data) = lcu(client, &lock, HISTORY).await
+    if let Some(data) = history
         && let Some(games) = data["games"]["games"].as_array()
     {
         let mut matches: Vec<_> = games
@@ -65,7 +75,20 @@ pub async fn account_profile(client: &Client, expected: &AccountIdentity) -> Pro
             .filter_map(|game| recent(game, &me, &expected.platform))
             .collect();
         let issue = (matches.len() < games.len().min(12)).then_some(Issue::Unavailable);
-        fill_details(client, &lock, &me, &mut matches).await;
+        if matches
+            .iter()
+            .any(|(_, r)| r.participants.len() < 10 || r.team_kills.is_none())
+            && still_logged_in(client, &lock, &me).await
+        {
+            let summaries: Vec<_> = matches.iter().map(|(_, record)| record).collect();
+            let _ = progress.send(serde_json::json!({
+                "solo": profile.solo,
+                "flex": profile.flex,
+                "rankIssue": profile.rank_issue,
+                "history": {"matches": summaries, "issue": issue}
+            }));
+        }
+        fill_details(client, &lock, &me, &mut matches, cache, &expected.platform).await;
         profile.history = MatchHistory {
             matches: matches.into_iter().map(|(_, record)| record).collect(),
             issue,
@@ -79,10 +102,73 @@ pub async fn account_profile(client: &Client, expected: &AccountIdentity) -> Pro
     }
 }
 
-async fn fill_details(client: &Client, lock: &Lockfile, me: &Value, matches: &mut [(u64, Recent)]) {
+pub async fn post_game_details(
+    client: &Client,
+    account: &AccountIdentity,
+    id: u64,
+    cache: &crate::cache::Cache,
+) -> Option<Recent> {
+    let (lock, me) = login(client, account).await?;
+    let request = lcu_request(
+        client,
+        &lock,
+        Method::GET,
+        &format!("/lol-match-history/v1/games/{id}"),
+    );
+    let detail = detail_cached(cache, request, &account.platform, id).await;
+    let parse = |game: &Value| {
+        recent(game, &me, &account.platform)
+            .filter(|(actual, record)| *actual == id && record.participants.len() > 1)
+    };
+    let record = if let Some((_, record)) = detail.as_ref().and_then(parse) {
+        record
+    } else {
+        let history = lcu(client, &lock, HISTORY).await?;
+        let game = history["games"]["games"]
+            .as_array()?
+            .iter()
+            .find(|game| game["gameId"] == id)?;
+        parse(game)?.1
+    };
+    still_logged_in(client, &lock, &me).await.then_some(record)
+}
+
+async fn detail_cached(
+    cache: &crate::cache::Cache,
+    request: reqwest::RequestBuilder,
+    server: &str,
+    id: u64,
+) -> Option<Value> {
+    let key = crate::cache::key(b"lcu", &format!("{server}/{id}"));
+    if let Some(data) = cache.read(key).await {
+        return Some(data);
+    }
+    let data = request_json(request).await?;
+    if data["gameId"] == id
+        && data["participants"]
+            .as_array()
+            .is_some_and(|rows| rows.len() >= 10)
+        && data["participantIdentities"]
+            .as_array()
+            .is_some_and(|rows| rows.len() >= 10)
+    {
+        cache.save(key, data.clone(), crate::cache::MATCH_AGE).await;
+    }
+    Some(data)
+}
+
+async fn fill_details(
+    client: &Client,
+    lock: &Lockfile,
+    me: &Value,
+    matches: &mut [(u64, Recent)],
+    cache: &crate::cache::Cache,
+    server: &str,
+) {
     let games: Vec<_> = matches
         .iter()
         .enumerate()
+        .filter(|(_, (_, record))| record.participants.len() < 10 || record.team_kills.is_none())
         .map(|(index, (id, _))| (index, *id))
         .collect();
     for batch in games.chunks(4) {
@@ -94,7 +180,11 @@ async fn fill_details(client: &Client, lock: &Lockfile, me: &Value, matches: &mu
                 Method::GET,
                 &format!("/lol-match-history/v1/games/{id}"),
             );
-            requests.spawn(async move { (index, id, request_json(request).await) });
+            let cache = cache.clone();
+            let server = server.to_owned();
+            requests.spawn(async move {
+                (index, id, detail_cached(&cache, request, &server, id).await)
+            });
         }
         while let Some(result) = requests.join_next().await {
             if let Ok((index, id, Some(data))) = result
@@ -111,6 +201,72 @@ async fn fill_details(client: &Client, lock: &Lockfile, me: &Value, matches: &mu
             }
         }
     }
+}
+
+fn solo_rank(data: &Value) -> Option<Option<Rank>> {
+    let entry = data["queueMap"].get("RANKED_SOLO_5x5")?;
+    match entry["tier"].as_str()? {
+        "" | "NONE" | "UNRANKED" => Some(None),
+        _ => Some(Some(Rank {
+            tier: string(entry, "tier"),
+            division: string(entry, "division"),
+            lp: entry["leaguePoints"].as_u64()?,
+            wins: number(entry, "wins"),
+            losses: number(entry, "losses"),
+        })),
+    }
+}
+
+pub async fn local_ranks(
+    client: &Client,
+    account: &AccountIdentity,
+    ids: &[(usize, String)],
+    cache: &crate::cache::Cache,
+) -> std::collections::HashMap<usize, Option<Rank>> {
+    let mut ranks = std::collections::HashMap::new();
+    if ids.is_empty() {
+        return ranks;
+    }
+    let Some((lock, me)) = login(client, account).await else {
+        return ranks;
+    };
+    for batch in ids.chunks(4) {
+        let mut jobs = JoinSet::new();
+        for (index, id) in batch {
+            let index = *index;
+            let request = lcu_request(
+                client,
+                &lock,
+                Method::GET,
+                &format!("/lol-ranked/v1/ranked-stats/{id}"),
+            );
+            let key = crate::cache::key(b"lcu-rank", &format!("{}/{id}", account.platform));
+            let cache = cache.clone();
+            jobs.spawn(async move {
+                if let Some(data) = cache.read(key).await {
+                    return (index, Some(data));
+                }
+                let data = request_json(request).await;
+                if let Some(value) = data.as_ref().filter(|v| solo_rank(v).is_some()) {
+                    cache
+                        .save(key, value.clone(), std::time::Duration::from_secs(900))
+                        .await;
+                }
+                (index, data)
+            });
+        }
+        while let Some(result) = jobs.join_next().await {
+            if let Ok((index, Some(data))) = result
+                && let Some(rank) = solo_rank(&data)
+            {
+                ranks.insert(index, rank);
+            }
+        }
+    }
+    if !still_logged_in(client, &lock, &me).await {
+        ranks.clear();
+    }
+    ranks
 }
 
 fn rank(entry: &Value) -> Option<Rank> {
@@ -220,8 +376,81 @@ fn recent(game: &Value, me: &Value, server: &str) -> Option<(u64, Recent)> {
     Some((game_id, record))
 }
 
+pub async fn month_games(
+    client: &Client,
+    expected: &AccountIdentity,
+    since: u64,
+) -> Option<(String, Vec<Recent>, bool)> {
+    let (lock, me) = login(client, expected).await?;
+    let puuid = me["puuid"].as_str()?.to_owned();
+    let mut records = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut valid = true;
+    let mut complete = false;
+    let mut start = 0;
+    for _ in 0..100 {
+        let path = format!(
+            "/lol-match-history/v1/products/lol/current-summoner/matches?begIndex={start}&endIndex={}",
+            start + 19
+        );
+        let Some(data) = lcu(client, &lock, &path).await else {
+            break;
+        };
+        let Some(games) = data["games"]["games"].as_array() else {
+            break;
+        };
+        let before = seen.len();
+        let mut reached = false;
+        for game in games {
+            if game["gameCreation"]
+                .as_u64()
+                .is_some_and(|t| t > 0 && t < since)
+            {
+                reached = true;
+                continue;
+            }
+            if let Some((id, mut record)) = recent(game, &me, &expected.platform)
+                && record.started_at.is_some()
+            {
+                if seen.insert(id) {
+                    record.participants.clear();
+                    records.push(record);
+                }
+            } else {
+                valid = false;
+            }
+        }
+        if reached {
+            complete = valid;
+            break;
+        }
+        if seen.len() == before {
+            break;
+        }
+        start += games.len();
+    }
+    still_logged_in(client, &lock, &me)
+        .await
+        .then_some((puuid, records, complete))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn solo_queue_distinguishes_missing_and_unranked() {
+        let mut data = serde_json::json!({"queueMap":{"RANKED_FLEX_SR":{"tier":"MASTER"}}});
+        assert!(super::solo_rank(&data).is_none());
+        data["queueMap"]["RANKED_SOLO_5x5"] = serde_json::json!({"tier":"NONE"});
+        assert!(matches!(super::solo_rank(&data), Some(None)));
+        data["queueMap"]["RANKED_SOLO_5x5"] =
+            serde_json::json!({"tier":"GOLD","division":"II","leaguePoints":42});
+        let rank = super::solo_rank(&data).unwrap().unwrap();
+        assert_eq!(
+            (rank.tier.as_str(), rank.division.as_str(), rank.lp),
+            ("GOLD", "II", 42)
+        );
+    }
+
     use super::*;
     use serde_json::json;
 

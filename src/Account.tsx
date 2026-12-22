@@ -14,12 +14,20 @@ import {
 } from "react";
 import type { LinkHandler } from "./Analytics";
 import { championFor, type Catalog } from "./catalog";
-import { MatchDetails, MatchItems, MatchPortrait } from "./MatchDetails";
+import { useHistoryScores } from "./useOpScores";
+import {
+  ScoreBadge,
+  MatchDetails,
+  MatchItems,
+  MatchPortrait,
+} from "./MatchDetails";
 import {
   accountPlatforms,
   desktop,
   errorText,
   getAccountProfile,
+  getPostDetails,
+  type PostGame,
   issueText,
   percentage,
   profileUrl,
@@ -27,6 +35,8 @@ import {
   tiers,
   type AccountIdentity,
   type AccountMatch,
+  type MatchParticipant,
+  type OpScore,
   type AccountProfile,
   type KeyStatus,
   type Rank,
@@ -76,6 +86,9 @@ export function savedAccount(): AccountIdentity | null {
   }
   return null;
 }
+
+let recentProfile:
+  { key: string; profile: AccountProfile; until: number } | undefined;
 
 export function AccountSettings({
   identity,
@@ -290,17 +303,20 @@ function itemVersion(match: AccountMatch, catalog: Catalog) {
 }
 
 function MatchRow({
+  scores,
   match,
   catalog,
   onOpen,
 }: {
   match: AccountMatch;
+  scores?: Map<MatchParticipant, OpScore> | null;
   catalog: Catalog;
   onOpen: (id: string) => void;
 }) {
   const champion = championFor(catalog, match);
   const date = match.startedAt ? new Date(match.startedAt) : null;
   const duration = match.durationSeconds;
+  const me = match.participants?.find((p) => p.isMe);
   const participation = match.kills + match.assists;
   const itemPatch = itemVersion(match, catalog);
 
@@ -324,13 +340,16 @@ function MatchRow({
             </small>
           </span>
         </span>
-        <span className="account-match-stat">
-          <strong className="account-result">
-            {match.win ? "Победа" : "Поражение"}
-          </strong>
-          <small className="numeric" title="Убийства / смерти / содействия">
-            {match.kills} / {match.deaths} / {match.assists}
-          </small>
+        <span className="account-kda">
+          <span className="account-match-stat">
+            <strong className="account-result">
+              {match.win ? "Победа" : "Поражение"}
+            </strong>
+            <small className="numeric" title="Убийства / смерти / содействия">
+              {match.kills} / {match.deaths} / {match.assists}
+            </small>
+          </span>
+          {me && scores && <ScoreBadge player={me} scores={scores} />}
         </span>
         <span
           className="account-match-stat numeric"
@@ -371,15 +390,18 @@ function MatchRow({
 }
 
 function AccountStats({
+  identity,
   profile,
   catalog,
   onOpen,
 }: {
   profile: AccountProfile;
+  identity: AccountIdentity | null;
   catalog: Catalog;
   onOpen: (id: string) => void;
 }) {
   const { matches, issue } = profile.history;
+  const scores = useHistoryScores(identity, matches);
   const wins = matches.filter((match) => match.win).length;
   return (
     <>
@@ -416,6 +438,7 @@ function AccountStats({
             <ol>
               {matches.map((match) => (
                 <MatchRow
+                  scores={scores[match.id]}
                   key={match.id}
                   match={match}
                   catalog={catalog}
@@ -459,6 +482,7 @@ export default function Account({
   const [result, setResult] = useState<{
     request: string;
     profile?: AccountProfile;
+    refreshing?: boolean;
     error?: string;
   }>();
   const { configured, revision } = keyStatus;
@@ -474,23 +498,78 @@ export default function Account({
     local ? lastGameId : null,
     attempt,
   ]);
+  const cacheId = JSON.stringify([
+    platform,
+    gameName,
+    tagLine,
+    local,
+    configured,
+    revision,
+    lastGameId,
+  ]);
   const current = result?.request === request ? result : undefined;
 
   useEffect(() => {
     if (!desktop || !platform || !gameName || !tagLine || !available) return;
     let active = true;
-    void getAccountProfile({ platform, gameName, tagLine }, revision).then(
-      (profile) => {
+    if (
+      !attempt &&
+      recentProfile?.key === cacheId &&
+      recentProfile.until > Date.now()
+    ) {
+      const profile = recentProfile.profile;
+      void Promise.resolve().then(() => {
         if (active) setResult({ request, profile });
+      });
+      return () => {
+        active = false;
+      };
+    }
+    const previous =
+      recentProfile?.key === cacheId &&
+      recentProfile.until + 14 * 60000 > Date.now()
+        ? recentProfile.profile
+        : undefined;
+    const preview = (profile: AccountProfile) => {
+      if (active) setResult({ request, profile, refreshing: true });
+    };
+    if (previous) void Promise.resolve().then(() => preview(previous));
+    void getAccountProfile(
+      { platform, gameName, tagLine },
+      revision,
+      preview,
+      lastGameId,
+    ).then(
+      (profile) => {
+        if (active) {
+          if (!profile.rankIssue && !profile.history.issue)
+            recentProfile = {
+              key: cacheId,
+              profile,
+              until: Date.now() + 60000,
+            };
+          setResult({ request, profile });
+        }
       },
       (error: unknown) => {
-        if (active) setResult({ request, error: errorText(error) });
+        if (active)
+          setResult({ request, profile: previous, error: errorText(error) });
       },
     );
     return () => {
       active = false;
     };
-  }, [platform, gameName, tagLine, available, revision, request]);
+  }, [
+    platform,
+    gameName,
+    tagLine,
+    available,
+    revision,
+    request,
+    cacheId,
+    lastGameId,
+    attempt,
+  ]);
 
   const url =
     identity &&
@@ -531,12 +610,11 @@ export default function Account({
 
   if (match) {
     return (
-      <MatchDetails
+      <GameDetails
+        onLink={onLink}
         match={match}
         catalog={catalog}
-        itemPatch={itemVersion(match, catalog)}
-        queue={queues[match.queueId] ?? "Другой режим"}
-        date={match.startedAt ? matchDate.format(match.startedAt) : null}
+        identity={identity}
         onBack={() => onMatch()}
       />
     );
@@ -610,6 +688,11 @@ export default function Account({
         </p>
       ) : (
         <>
+          {current.refreshing && (
+            <p className="muted" role="status">
+              Обновляем статистику…
+            </p>
+          )}
           {error && (
             <div className="notice" role="status">
               <span>{error}</span>
@@ -624,6 +707,8 @@ export default function Account({
           )}
           {profile && (
             <AccountStats
+              key={request}
+              identity={current.refreshing ? null : identity}
               profile={profile}
               catalog={catalog}
               onOpen={openMatch}
@@ -633,4 +718,162 @@ export default function Account({
       )}
     </div>
   );
+}
+
+function GameDetails({
+  onLink,
+  match,
+  catalog,
+  identity,
+  onBack,
+  lpDelta,
+}: {
+  match: AccountMatch;
+  catalog: Catalog;
+  identity: AccountIdentity | null;
+  onLink: LinkHandler;
+  onBack?: () => void;
+  lpDelta?: number | null;
+}) {
+  return (
+    <MatchDetails
+      onLink={onLink}
+      match={match}
+      catalog={catalog}
+      itemPatch={itemVersion(match, catalog)}
+      queue={queues[match.queueId] ?? "Другой режим"}
+      date={match.startedAt ? matchDate.format(match.startedAt) : null}
+      key={match.id}
+      identity={identity}
+      onBack={onBack}
+      lpDelta={lpDelta}
+    />
+  );
+}
+
+export function FinishedGame({
+  onLink,
+  result,
+  identity,
+  catalog,
+}: {
+  onLink: LinkHandler;
+  result: PostGame;
+  identity: AccountIdentity;
+  catalog: Catalog;
+}) {
+  const [details, setDetails] = useState<AccountMatch>();
+  const [attempt, setAttempt] = useState(0);
+  const [failed, setFailed] = useState(false);
+
+  const instant = identity.platform.toUpperCase() + "_" + result.gameId;
+  const id = result.gameId;
+  useEffect(() => {
+    let active = true;
+    let timer: number;
+    async function load(attempt: number) {
+      const match = await getPostDetails(id).catch(() => null);
+      if (!active) return;
+      if (match?.participants?.length && match.id.endsWith("_" + id))
+        setDetails(match);
+      else if (attempt < 3)
+        timer = window.setTimeout(
+          () => void load(attempt + 1),
+          [2000, 6000, 15000][attempt],
+        );
+      else setFailed(true);
+    }
+    void load(0);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [id, attempt]);
+  const [initial, setInitial] = useState(() => instantMatch(result, instant));
+  if (
+    result.win != null &&
+    (!initial ||
+      (result.participants?.length ?? 0) > (initial.participants?.length ?? 0))
+  )
+    setInitial(instantMatch(result, instant));
+  const match =
+    details &&
+    (details.participants?.length ?? 0) >= (initial?.participants?.length ?? 0)
+      ? details
+      : initial;
+  return (
+    <>
+      {match && (
+        <GameDetails
+          onLink={onLink}
+          match={match}
+          catalog={catalog}
+          identity={identity}
+          lpDelta={result.lpDelta}
+        />
+      )}
+      {!match && <p className="notice">Данные матча пока недоступны.</p>}
+      {!details && failed && (
+        <button
+          type="button"
+          className="text-button"
+          onClick={() => {
+            setFailed(false);
+            setAttempt((n) => n + 1);
+          }}
+        >
+          Обновить данные из истории League
+        </button>
+      )}
+    </>
+  );
+}
+
+function instantMatch(result: PostGame, id: string): AccountMatch | undefined {
+  if (result.win == null) return;
+  const participants = result.participants?.length
+    ? result.participants
+    : [
+        {
+          isMe: true,
+          teamId: null,
+          name: "",
+          champion: "",
+          championId: result.championId ?? 0,
+          level: null,
+          win: result.win,
+          kills: result.performance.kda?.kills ?? null,
+          deaths: result.performance.kda?.deaths ?? null,
+          assists: result.performance.kda?.assists ?? null,
+          visionScore: null,
+          cs: result.performance.cs,
+          gold: result.gold,
+          damage: result.damage,
+          damageTaken: null,
+          items: result.performance.items,
+          trinket: null,
+        },
+      ];
+  const me = participants.find((p) => p.isMe);
+  return {
+    id,
+    participants,
+    teams: result.teams,
+    startedAt: result.startedAt ?? null,
+    durationSeconds: result.durationSeconds,
+    queueId: result.queueId ?? 0,
+    win: result.win,
+    championId: result.championId ?? me?.championId,
+    champion: "",
+    role: "",
+    laneOpponent: "",
+    patch: "",
+    trinket: null,
+    items: result.performance.items,
+    cs: result.performance.cs,
+    teamKills: null,
+    kills: result.performance.kda?.kills ?? me?.kills ?? 0,
+    deaths: result.performance.kda?.deaths ?? me?.deaths ?? 0,
+    assists: result.performance.kda?.assists ?? me?.assists ?? 0,
+  };
 }

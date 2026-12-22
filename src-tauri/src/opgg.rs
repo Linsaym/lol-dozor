@@ -1,4 +1,6 @@
 mod analysis;
+mod scores;
+pub use scores::{Game, Score};
 mod draft;
 mod guide;
 mod transport;
@@ -13,6 +15,28 @@ use std::{
     time::{Duration, Instant},
 };
 use transport::Transport;
+
+fn region(platform: &str) -> Result<&'static str, Issue> {
+    let region = match platform {
+        "ru" => "RU",
+        "euw1" => "EUW",
+        "eun1" => "EUNE",
+        "na1" => "NA",
+        "kr" => "KR",
+        "jp1" => "JP",
+        "br1" => "BR",
+        "la1" => "LAN",
+        "la2" => "LAS",
+        "oc1" => "OCE",
+        "tr1" => "TR",
+        "me1" => "ME",
+        "ph2" | "sg2" | "th2" => "SG",
+        "tw2" => "TW",
+        "vn2" => "VN",
+        _ => return Err(Issue::UnsupportedRegion),
+    };
+    Ok(region)
+}
 
 type ProfileKey = (&'static str, String, String, bool);
 
@@ -40,24 +64,7 @@ impl Opgg {
         tag: &str,
         flex: bool,
     ) -> Result<Option<Rank>, Issue> {
-        let region = match platform {
-            "ru" => "RU",
-            "euw1" => "EUW",
-            "eun1" => "EUNE",
-            "na1" => "NA",
-            "kr" => "KR",
-            "jp1" => "JP",
-            "br1" => "BR",
-            "la1" => "LAN",
-            "la2" => "LAS",
-            "oc1" => "OCE",
-            "tr1" => "TR",
-            "me1" => "ME",
-            "ph2" | "sg2" | "th2" => "SG",
-            "tw2" => "TW",
-            "vn2" => "VN",
-            _ => return Err(Issue::UnsupportedRegion),
-        };
+        let region = region(platform)?;
         let key = (region, name.to_owned(), tag.to_owned(), flex);
         self.ranks
             .retain(|_, (time, _)| time.elapsed() < Duration::from_secs(900));
@@ -76,6 +83,12 @@ impl Opgg {
             )
             .await?;
         let rank = parse_rank(&text, flex)?;
+        if let Ok(other) = parse_rank(&text, !flex) {
+            self.ranks.insert(
+                (region, name.to_owned(), tag.to_owned(), !flex),
+                (Instant::now(), other),
+            );
+        }
         self.ranks.insert(key, (Instant::now(), rank.clone()));
         Ok(rank)
     }

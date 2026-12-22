@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 use std::time::{Duration, Instant};
 
-#[derive(Deserialize, Hash, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Hash, PartialEq, Eq)]
 pub struct DraftQuery {
     patch: String,
     position: String,
@@ -12,16 +12,17 @@ pub struct DraftQuery {
     tool: Tool,
 }
 
-#[derive(Deserialize, Hash, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Hash, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 enum Tool {
     Meta,
     Analysis { champion: String },
     Counters { champion: String },
+    LaneOpponents { champion: String, id: u64 },
     Synergy { champion: String, lane: String },
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum DraftData {
     Meta(Vec<Meta>),
@@ -29,7 +30,7 @@ pub enum DraftData {
     Pairs(Vec<Pair>),
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Meta {
     name: String,
     games: u64,
@@ -41,7 +42,7 @@ pub struct Meta {
     previous: Option<u64>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Pair {
     id: u64,
     games: u64,
@@ -52,6 +53,18 @@ fn lane(value: &str) -> Result<&str, Issue> {
     match value {
         "top" | "mid" | "adc" | "jungle" | "support" => Ok(value),
         _ => Err(Issue::NotFound),
+    }
+}
+
+impl DraftQuery {
+    pub fn pair_key(&self) -> Option<crate::cache::Key> {
+        if matches!(self.tool, Tool::Analysis { .. } | Tool::Meta) {
+            return None;
+        }
+        Some(crate::cache::key(
+            b"pairs-v1",
+            &serde_json::to_string(self).ok()?,
+        ))
     }
 }
 
@@ -89,6 +102,22 @@ impl Opgg {
                     .call("lol_get_champion_analysis", params)
                     .await?;
                 DraftData::Analysis(Box::new(analysis::parse(&text)?))
+            }
+            Tool::LaneOpponents { champion, id } => {
+                // A guide requires an opponent, but its counters table covers the whole lane.
+                let champion = champion_code(champion)?;
+                let (first, second) = match position {
+                    "top" => ("GAREN", "DARIUS"),
+                    "jungle" => ("VI", "VIEGO"),
+                    "mid" => ("AHRI", "ZED"),
+                    "adc" => ("JINX", "JHIN"),
+                    _ => ("LULU", "NAMI"),
+                };
+                let opponent = if champion == first { second } else { first };
+                let text=self.transport.call("lol_get_lane_matchup_guide",json!({
+                    "my_champion":champion,"opponent_champion":opponent,"position":position,"lang":"en_US"
+                })).await?;
+                DraftData::Pairs(lane_opponents(&text, *id, position)?)
             }
             Tool::Counters { champion } => {
                 let fields = "data.weak_counters[].{champion_id,play,counter_win_rate}";
@@ -200,6 +229,31 @@ fn meta(text: &str, position: &str) -> Result<Vec<Meta>, Issue> {
     Ok(result)
 }
 
+fn lane_opponents(text: &str, id: u64, position: &str) -> Result<Vec<Pair>, Issue> {
+    let response: serde_json::Value = serde_json::from_str(text).map_err(|_| Issue::Unavailable)?;
+    let data = &response["data"];
+    if response["position"] != position || data["summary"]["id"] != id {
+        return Err(Issue::NotFound);
+    }
+    Ok(data["counters"]
+        .as_array()
+        .ok_or(Issue::Unavailable)?
+        .iter()
+        .filter_map(|row| {
+            let games = row["play"].as_u64()?;
+            let wins = row["win"].as_u64()?;
+            if games == 0 || wins > games {
+                return None;
+            }
+            Some(Pair {
+                id: row["champion_id"].as_u64()?,
+                games,
+                rate: (games - wins) as f64 / games as f64,
+            })
+        })
+        .collect())
+}
+
 fn counters(text: &str) -> Result<Vec<Pair>, Issue> {
     let list = rows::<(u64, u64, f64)>(
         text,
@@ -278,6 +332,18 @@ mod tests {
                 let query = serde_json::from_value(
                     json!({"patch":"test","kind":"analysis","position":position,"champion":champion}),
                 ).unwrap();
+                let id = match champion {
+                    "Ahri" => 103,
+                    "Garen" => 86,
+                    "LeeSin" => 64,
+                    "Jinx" => 222,
+                    _ => 412,
+                };
+                let opponents=serde_json::from_value(json!({"patch":"test","kind":"laneOpponents","position":position,"champion":champion,"id":id})).unwrap();
+                assert!(
+                    matches!(opgg.draft(opponents).await.unwrap(),DraftData::Pairs(list) if list.len()>3),
+                    "{champion}"
+                );
                 let data = opgg
                     .draft(query)
                     .await

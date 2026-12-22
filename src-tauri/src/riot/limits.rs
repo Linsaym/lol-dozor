@@ -69,7 +69,8 @@ impl Limits {
             }
         }
         if seconds > 0 {
-            self.pause_until = Some(now + Duration::from_secs(seconds.into()));
+            let until = now + Duration::from_secs(seconds.into());
+            self.pause_until = Some(self.pause_until.map_or(until, |current| current.max(until)));
         }
     }
 }
@@ -129,6 +130,8 @@ mod tests {
         limits.observe(&headers, false, now);
         assert_eq!(limits.reserve(now), Duration::from_secs(10));
         headers.insert("Retry-After", "25".parse().unwrap());
+        limits.observe(&headers, true, now);
+        headers.insert("Retry-After", "1".parse().unwrap());
         limits.observe(&headers, true, now);
         assert_eq!(limits.reserve(now), Duration::from_secs(25));
         assert_eq!(

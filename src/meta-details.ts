@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { restoreAnalysis, loadAnalysis } from "./analysis-cache";
 import { useEffect, useState } from "react";
 import type { Position } from "./game";
 import { lanes, type Rated } from "./meta";
@@ -182,9 +182,12 @@ export function useAnalysis(
   visible: Set<string>,
   role: Position,
   patch: string,
+  expires: number,
   demo: boolean,
 ) {
-  const [results, setResults] = useState<Record<string, Entry>>({});
+  const [results, setResults] = useState<Record<string, Entry>>(() =>
+    demo ? {} : restoreAnalysis(rows, role, patch),
+  );
   const [busy, setBusy] = useState(false);
   const [failures, setFailures] = useState(0);
   const paused = failures >= 2;
@@ -199,13 +202,7 @@ export function useAnalysis(
     const timeout = window.setTimeout(
       () => {
         setBusy(true);
-        const query = {
-          kind: "analysis",
-          champion: next,
-          position: lanes[role],
-          patch,
-        };
-        void invoke<Analysis>("opgg_draft", { query })
+        void loadAnalysis(role, next, patch, expires)
           .then(
             (data) => {
               setResults((current) => ({ ...current, [next]: data }));
@@ -227,7 +224,7 @@ export function useAnalysis(
       next === active ? 60 : 320,
     );
     return () => window.clearTimeout(timeout);
-  }, [next, active, busy, demo, paused, patch, role]);
+  }, [next, active, busy, demo, paused, patch, role, expires]);
   function retry() {
     setFailures(0);
     setResults((current) =>

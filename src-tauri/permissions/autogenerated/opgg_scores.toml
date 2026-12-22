@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-opgg-scores"
+description = "Enables the opgg_scores command without any pre-configured scope."
+commands.allow = ["opgg_scores"]
+
+[[permission]]
+identifier = "deny-opgg-scores"
+description = "Denies the opgg_scores command without any pre-configured scope."
+commands.deny = ["opgg_scores"]

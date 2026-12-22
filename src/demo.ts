@@ -80,6 +80,7 @@ export const demoMatch: Match = {
 export const demoDraft: DraftState = {
   role: "TOP",
   myChampion: null,
+  banComplete: false,
   locked: false,
   allies: demoMatch.players
     .filter((player) => player.team === 100 && !player.isMe)

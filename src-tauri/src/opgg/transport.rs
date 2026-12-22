@@ -25,6 +25,7 @@ impl Transport {
     }
 
     async fn post(&mut self, message: Value) -> Result<Response, Issue> {
+        let _timer = crate::metrics::OP_GG.start();
         let mut request = self
             .client
             .post(URL)

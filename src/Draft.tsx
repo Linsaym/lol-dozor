@@ -103,6 +103,7 @@ function DraftPortrait({
 }
 
 interface PickerProps {
+  preferred?: readonly number[];
   title: string;
   catalog: Catalog;
   selected: ReadonlySet<string>;
@@ -113,6 +114,7 @@ interface PickerProps {
 }
 
 export function ChampionPicker({
+  preferred = [],
   title,
   catalog,
   selected,
@@ -139,6 +141,8 @@ export function ChampionPicker({
         );
       return (
         Number(exact(right)) - Number(exact(left)) ||
+        Number(preferred.includes(right.key)) -
+          Number(preferred.includes(left.key)) ||
         left.name.localeCompare(right.name, "ru")
       );
     });

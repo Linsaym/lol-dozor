@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-match-ranks"
+description = "Enables the match_ranks command without any pre-configured scope."
+commands.allow = ["match_ranks"]
+
+[[permission]]
+identifier = "deny-match-ranks"
+description = "Denies the match_ranks command without any pre-configured scope."
+commands.deny = ["match_ranks"]

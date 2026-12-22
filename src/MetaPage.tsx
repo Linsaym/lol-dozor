@@ -514,12 +514,18 @@ function Details({
 }
 
 function Board({
+  expires,
   role,
   rows,
   filter,
   catalog,
   demo,
-}: Source & { role: Position; rows: Rated[]; filter: string }) {
+}: Source & {
+  expires: number;
+  role: Position;
+  rows: Rated[];
+  filter: string;
+}) {
   const [sort, setSort] = useState({ index: 0, desc: false });
   const [chosen, setChosen] = useState("");
   const [visible, setVisible] = useState(new Set<string>());
@@ -571,6 +577,7 @@ function Board({
     ),
     role,
     catalog.patch,
+    expires,
     demo,
   );
   const images = {
@@ -777,6 +784,7 @@ export default function MetaPage({
           role={role}
           catalog={catalog}
           demo={demo}
+          expires={meta.expires}
           rows={meta.rows}
           filter={filter}
         />

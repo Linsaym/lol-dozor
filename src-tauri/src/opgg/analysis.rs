@@ -99,7 +99,7 @@ fn expand(value: Value, schema: &Schema<'_>) -> Result<Value, Issue> {
     }
 }
 
-pub fn parse(text: &str) -> Result<Analysis, Issue> {
+pub(super) fn decode(text: &str, prefix: &str) -> Result<Value, Issue> {
     let schema: Schema = text
         .lines()
         .filter_map(|line| {
@@ -109,7 +109,7 @@ pub fn parse(text: &str) -> Result<Analysis, Issue> {
         .collect();
     let body = text
         .lines()
-        .find(|line| line.starts_with("LolGetChampionAnalysis("))
+        .find(|line| line.starts_with(prefix))
         .ok_or(Issue::Unavailable)?;
     // Convert Name(a,b) into {"Name":[a,b]} outside quoted strings only.
     let mut output = String::with_capacity(body.len());
@@ -142,7 +142,11 @@ pub fn parse(text: &str) -> Result<Analysis, Issue> {
         }
     }
     let raw = serde_json::from_str(&output).map_err(|_| Issue::Unavailable)?;
-    let mut result = expand(raw, &schema)?;
+    expand(raw, &schema)
+}
+
+pub fn parse(text: &str) -> Result<Analysis, Issue> {
+    let mut result = decode(text, "LolGetChampionAnalysis(")?;
     let data: Analysis =
         serde_json::from_value(result["data"].take()).map_err(|_| Issue::Unavailable)?;
     if data.core_items.is_none() && data.runes.is_none() && data.weak_counters.is_none() {

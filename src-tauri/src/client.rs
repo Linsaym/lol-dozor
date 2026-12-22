@@ -3,7 +3,7 @@ mod preparation;
 mod profile;
 
 pub use preparation::{PreparationSettings, prepare_matches};
-pub use profile::{account_profile, owned_champions};
+pub use profile::{account_profile, local_ranks, month_games, owned_champions, post_game_details};
 
 use reqwest::{Client, Method, RequestBuilder, Url};
 use serde::Serialize;
@@ -78,9 +78,19 @@ impl AccountIdentity {
     }
 }
 
-#[derive(Default, Serialize)]
+#[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
+    #[serde(skip)]
+    connection: Option<crate::cache::Key>,
+    #[serde(skip)]
+    summoner: Option<(std::time::Instant, Value)>,
+    #[serde(skip)]
+    session: Option<(std::time::Instant, Value)>,
+    #[serde(skip)]
+    pickable: Option<(std::time::Instant, Value)>,
+    #[serde(skip)]
+    live_context: Option<(std::time::Instant, Value)>,
     connected: bool,
     phase: String,
     pub platform: String,
@@ -89,18 +99,19 @@ pub struct Snapshot {
     pub game: Option<Game>,
     draft: Option<Draft>,
     draft_context: Option<u64>,
-    post_game: Option<PostGame>,
+    pub post_game: Option<PostGame>,
     #[serde(skip)]
     gameflow_game_id: Option<u64>,
     #[serde(skip)]
     draft_generation: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Draft {
     role: String,
     my_champion: Option<u64>,
+    ban_complete: bool,
     locked: bool,
     allies: Vec<DraftAlly>,
     enemies: BTreeSet<u64>,
@@ -110,7 +121,7 @@ struct Draft {
     runes: Option<RunePage>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RunePage {
     name: String,
@@ -118,7 +129,7 @@ struct RunePage {
     perks: Vec<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DraftAlly {
     champion: u64,
@@ -189,8 +200,10 @@ fn lockfiles() -> Vec<Lockfile> {
         }
     }
     folders.push(PathBuf::from(r"C:\Riot Games\League of Legends"));
+    let mut seen = BTreeSet::new();
     folders
         .into_iter()
+        .filter(|dir| seen.insert(dir.to_string_lossy().to_ascii_lowercase()))
         .filter_map(|dir| fs::read_to_string(dir.join("lockfile")).ok())
         .filter_map(|contents| parse_lockfile(&contents))
         .collect()
@@ -207,6 +220,7 @@ async fn lcu(client: &Client, lock: &Lockfile, path: &str) -> Option<Value> {
 }
 
 async fn request_json(request: RequestBuilder) -> Option<Value> {
+    let _timer = crate::metrics::LOCAL.start();
     request
         .send()
         .await
@@ -218,12 +232,35 @@ async fn request_json(request: RequestBuilder) -> Option<Value> {
         .ok()
 }
 
+struct PhaseSample {
+    connection: crate::cache::Key,
+    at: std::time::Instant,
+    phase: Value,
+}
+
 async fn current_lcu(client: &Client) -> Option<(Lockfile, Value)> {
+    // One short-lived sample per lockfile. Action checks always read their own fresh session.
+    static SAMPLE: tokio::sync::Mutex<Option<PhaseSample>> = tokio::sync::Mutex::const_new(None);
+    let mut sample = SAMPLE.lock().await;
     for lock in lockfiles() {
+        let connection = crate::cache::key(lock.password.as_bytes(), &lock.port.to_string());
+        if let Some(last) = sample.as_ref()
+            && last.connection == connection
+            && last.at.elapsed() < std::time::Duration::from_millis(800)
+        {
+            crate::metrics::LOCAL.hit();
+            return Some((lock, last.phase.clone()));
+        }
         if let Some(phase) = lcu(client, &lock, GAMEFLOW_PHASE).await {
+            *sample = Some(PhaseSample {
+                connection,
+                at: std::time::Instant::now(),
+                phase: phase.clone(),
+            });
             return Some((lock, phase));
         }
     }
+    *sample = None;
     None
 }
 
@@ -433,6 +470,11 @@ fn parse_draft(session: &Value, pickable: &Value) -> Option<Draft> {
     let their_team = session["theirTeam"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
+    let ban_complete = draft_actions(session).any(|action| {
+        (action["type"] == "ban" && action["actorCellId"] == my_cell && action["completed"] == true)
+            || (action["type"] == "pick"
+                && (action["isInProgress"] == true || action["completed"] == true))
+    });
     let mut locked_cells = BTreeSet::new();
     let mut enemies = BTreeSet::new();
     for action in draft_actions(session) {
@@ -483,6 +525,7 @@ fn parse_draft(session: &Value, pickable: &Value) -> Option<Draft> {
     Some(Draft {
         role: string(me, "assignedPosition"),
         my_champion: ally_champion(me),
+        ban_complete,
         locked: is_locked(me),
         allies,
         enemies,
@@ -514,14 +557,39 @@ pub async fn snapshot(client: &Client, previous: &Snapshot) -> Snapshot {
     if let Some((lock, phase)) = current_lcu(client).await {
         state.connected = true;
         state.phase = phase.as_str().unwrap_or("None").to_owned();
-        me = lcu(client, &lock, CURRENT_SUMMONER)
-            .await
+        state.connection = Some(crate::cache::key(
+            lock.password.as_bytes(),
+            &lock.port.to_string(),
+        ));
+        let same_connection = state.connection == previous.connection;
+        if same_connection
+            && state.phase == previous.phase
+            && previous
+                .summoner
+                .as_ref()
+                .is_some_and(|(at, _)| at.elapsed().as_secs() < 15)
+        {
+            state.summoner = previous.summoner.clone();
+        } else if let Some(data) = lcu(client, &lock, CURRENT_SUMMONER).await {
+            state.summoner = Some((std::time::Instant::now(), data));
+        }
+        me = state
+            .summoner
+            .as_ref()
+            .map(|(_, data)| data.clone())
             .unwrap_or_default();
         state.account = riot_id(&me).0;
-        let region = lcu(client, &lock, "/riotclient/region-locale")
-            .await
-            .unwrap_or_default();
-        state.platform = platform(&string(&region, "region"));
+        state.platform = if same_connection
+            && !previous.platform.is_empty()
+            && state.account == previous.account
+        {
+            previous.platform.clone()
+        } else {
+            let region = lcu(client, &lock, "/riotclient/region-locale")
+                .await
+                .unwrap_or_default();
+            platform(&string(&region, "region"))
+        };
         state.account_identity = AccountIdentity::from_client(&me, state.platform.clone());
         let same_account = state.account_identity.as_ref().is_some_and(|current| {
             previous
@@ -534,19 +602,63 @@ pub async fn snapshot(client: &Client, previous: &Snapshot) -> Snapshot {
                 state.draft_generation += 1;
             }
             state.draft_context = Some(state.draft_generation);
-            if let Some(draft) = lcu(client, &lock, CHAMP_SELECT_SESSION).await {
-                let pickable = lcu(client, &lock, PICKABLE_CHAMPIONS).await;
-                state.draft = parse_draft(&draft, pickable.as_ref().unwrap_or(&Value::Null));
-                if let Some(draft) = state.draft.as_mut() {
-                    draft.runes = lcu(client, &lock, "/lol-perks/v1/currentpage")
-                        .await
+            let pickable = async {
+                if same_connection
+                    && same_account
+                    && previous.phase == "ChampSelect"
+                    && previous
+                        .pickable
                         .as_ref()
-                        .and_then(rune_page);
+                        .is_some_and(|(at, _)| at.elapsed().as_secs() < 4)
+                {
+                    previous.pickable.clone()
+                } else {
+                    lcu(client, &lock, PICKABLE_CHAMPIONS)
+                        .await
+                        .map(|data| (std::time::Instant::now(), data))
+                }
+            };
+            let (draft, available, runes) = futures_util::future::join3(
+                lcu(client, &lock, CHAMP_SELECT_SESSION),
+                pickable,
+                lcu(client, &lock, "/lol-perks/v1/currentpage"),
+            )
+            .await;
+            if let Some(draft) = draft {
+                state.pickable = available;
+                state.draft = parse_draft(
+                    &draft,
+                    state
+                        .pickable
+                        .as_ref()
+                        .map(|(_, data)| data)
+                        .unwrap_or(&Value::Null),
+                );
+                if let Some(draft) = state.draft.as_mut() {
+                    draft.runes = runes.as_ref().and_then(rune_page);
                 }
             }
         } else if playing(&state.phase) || ending(&state.phase) {
-            session = lcu(client, &lock, GAMEFLOW_SESSION)
-                .await
+            if same_connection
+                && same_account
+                && previous.phase == state.phase
+                && previous.gameflow_game_id.is_some()
+                && (previous.game.as_ref().is_some_and(|g| g.scouting_ready)
+                    || (ending(&state.phase)
+                        && previous.post_game.as_ref().is_some_and(PostGame::complete)))
+                && previous
+                    .session
+                    .as_ref()
+                    .is_some_and(|(at, _)| at.elapsed().as_secs() < 30)
+            {
+                state.session = previous.session.clone();
+            } else if let Some(data) = lcu(client, &lock, GAMEFLOW_SESSION).await {
+                state.session = Some((std::time::Instant::now(), data));
+            }
+            session = state
+                .session
+                .as_ref()
+                .map(|(_, data)| data.clone())
                 .unwrap_or_default();
             state.gameflow_game_id = session["gameData"]["gameId"].as_u64().filter(|&id| id > 0);
         }
@@ -554,7 +666,18 @@ pub async fn snapshot(client: &Client, previous: &Snapshot) -> Snapshot {
             if same_account && (playing(&previous.phase) || ending(&previous.phase)) {
                 state.gameflow_game_id = state.gameflow_game_id.or(previous.gameflow_game_id);
             }
-            let latest = post_game::fetch(client, &lock, &me, state.gameflow_game_id).await;
+            let stable = same_connection
+                && same_account
+                && previous.phase == state.phase
+                && previous
+                    .post_game
+                    .as_ref()
+                    .is_some_and(|g| Some(g.game_id) == state.gameflow_game_id && g.complete());
+            let latest = if stable {
+                None
+            } else {
+                post_game::fetch(client, &lock, &me, state.gameflow_game_id).await
+            };
             state.post_game = if same_account && ending(&previous.phase) {
                 post_game::latest(latest, previous.post_game.as_ref(), state.gameflow_game_id)
             } else {
@@ -568,7 +691,33 @@ pub async fn snapshot(client: &Client, previous: &Snapshot) -> Snapshot {
         }
     }
     if !state.connected || playing(&state.phase) {
-        let live = live_data(client).await;
+        let context = previous.live_context.as_ref().filter(|(at, _)| {
+            at.elapsed().as_secs() < 30
+                && state.gameflow_game_id.is_some()
+                && state.gameflow_game_id == previous.gameflow_game_id
+                && state.connection == previous.connection
+                && state.account == previous.account
+        });
+        let live = if let Some((at, data)) = context
+            && let Some(players) =
+                request_json(client.get("https://127.0.0.1:2999/liveclientdata/playerlist"))
+                    .await
+                    .filter(|v| v.as_array().is_some_and(|p| !p.is_empty()))
+        {
+            state.live_context = Some((*at, data.clone()));
+            let mut live = data.clone();
+            live["allPlayers"] = players;
+            live
+        } else {
+            let live = live_data(client).await;
+            if live["allPlayers"].is_array() && live["activePlayer"].is_object() {
+                state.live_context = Some((
+                    std::time::Instant::now(),
+                    serde_json::json!({"activePlayer":live["activePlayer"],"gameData":live["gameData"]}),
+                ));
+            }
+            live
+        };
         let mut players = session_players(&session, &me);
         let live_roster = live_players(&live, &players, &me);
         let scouting_ready = !live_roster.is_empty();
@@ -628,6 +777,7 @@ pub async fn snapshot(client: &Client, previous: &Snapshot) -> Snapshot {
 }
 
 async fn live_data(client: &Client) -> Value {
+    let _timer = crate::metrics::LOCAL.start();
     let url = Url::parse("https://127.0.0.1:2999/liveclientdata/allgamedata").expect("static URL");
     if let Ok(response) = client.get(url).send().await
         && let Ok(response) = response.error_for_status()
@@ -693,6 +843,24 @@ mod tests {
         );
         game.players[0].is_me = false;
         assert_eq!(game.scout_players().count(), 0);
+    }
+
+    #[test]
+    fn draft_switches_after_local_ban_or_start_of_picks() {
+        let mut session = json!({
+            "localPlayerCellId": 1, "myTeam": [{"cellId": 1}],
+            "actions": [[
+                {"type":"ban","actorCellId":2,"completed":true},
+                {"type":"ban","actorCellId":1,"completed":false}
+            ],[{"type":"pick","actorCellId":3}]]
+        });
+        let complete = |s: &Value| parse_draft(s, &Value::Null).unwrap().ban_complete;
+        assert!(!complete(&session));
+        session["actions"][0][1]["completed"] = json!(true);
+        assert!(complete(&session));
+        session["actions"][0] = json!([]);
+        session["actions"][1][0]["isInProgress"] = json!(true);
+        assert!(complete(&session));
     }
 
     #[test]

@@ -66,7 +66,11 @@ pub async fn prepare_matches(
                 }),
             );
         }
+        let mut interval = 1;
         if let Some((lock, phase)) = current_lcu(&client).await {
+            if phase == "InProgress" {
+                interval = 5;
+            }
             let current = *settings.borrow();
             log.set_enabled(current.diagnostics);
             log.phase(phase.as_str().unwrap_or("Unknown"));
@@ -101,8 +105,9 @@ pub async fn prepare_matches(
         } else {
             pending_selection = None;
             log.phase("Disconnected");
+            interval = 3;
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_secs(interval)).await;
     }
 }
 

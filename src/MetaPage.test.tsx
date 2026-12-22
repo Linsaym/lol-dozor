@@ -1,3 +1,5 @@
+import "./test-dialog";
+import { draftAnalysis, cachedPairs } from "./analysis-cache";
 import "@testing-library/jest-dom/vitest";
 import {
   act,
@@ -10,6 +12,8 @@ import {
 import { afterEach, expect, test, vi } from "vitest";
 import { existsSync } from "node:fs";
 import { demoCatalog } from "./catalog";
+import { MatchDraft } from "./MatchDraft";
+import { demoDraft } from "./demo";
 import MetaPage from "./MetaPage";
 import { roles, type Position } from "./game";
 
@@ -18,6 +22,7 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke, isTauri: () => true }));
 
 afterEach(() => {
   cleanup();
+  localStorage.clear();
   invoke.mockReset();
   vi.unstubAllGlobals();
   vi.useRealTimers();
@@ -136,6 +141,30 @@ test("requests only selected and visible champions, caches answers, and recovers
   ).toHaveTextContent("Векс");
 });
 
+test("restores counters immediately on reopening and refreshes with the daily tier list", async () => {
+  vi.useFakeTimers();
+  invoke.mockImplementation(async (_cmd, { query }) =>
+    query.kind === "meta" ? rows : data,
+  );
+  const first = render(page("MIDDLE", false));
+  await act(async () => {});
+  await act(async () => vi.advanceTimersByTimeAsync(500));
+  expect(screen.getByText("Векс")).toBeVisible();
+  first.unmount();
+  invoke.mockClear();
+  render(page("MIDDLE", false));
+  await act(async () => {});
+  expect(screen.getByText("Векс")).toBeVisible();
+  await act(async () => vi.advanceTimersByTimeAsync(500));
+  expect(invoke).not.toHaveBeenCalled();
+  await act(async () => vi.advanceTimersByTimeAsync(86_400_000));
+  await act(async () => vi.advanceTimersByTimeAsync(500));
+  expect(invoke.mock.calls.map(([, args]) => args.query.kind)).toEqual([
+    "meta",
+    "analysis",
+  ]);
+});
+
 test("discards a late response from the previous position", async () => {
   vi.useFakeTimers();
   let resolve!: (value: unknown) => void;
@@ -155,4 +184,175 @@ test("discards a late response from the previous position", async () => {
   await act(async () => resolve(data));
   expect(screen.queryByText("Векс")).toBeNull();
   expect(screen.getByRole("table", { name: "Тир-лист · Топ" })).toBeVisible();
+});
+
+test("uses the assigned lane after browsing, filters live bans and restores cached tiers after hover", async () => {
+  vi.useFakeTimers();
+  invoke.mockImplementation(async (_cmd, { query }) => {
+    if (query.kind === "meta") return rows;
+    if (query.kind === "analysis")
+      return {
+        ...data,
+        synergies: {
+          top: [],
+          adc: [],
+          support: [],
+          jungle: [
+            { synergy_champion_id: 64, play: 231, win: 120 },
+            { synergy_champion_id: 234, play: 232, win: 116 },
+          ],
+        },
+      };
+    if (query.kind === "laneOpponents")
+      return [1, 134, 711, 157, 238].map((id) => ({
+        id,
+        rate: 0.54,
+        games: 210,
+      }));
+    return query.position === "jungle"
+      ? [
+          { id: 64, rate: 0.52, games: 231 },
+          { id: 234, rate: 0.5, games: 232 },
+        ]
+      : [];
+  });
+  const draft = (myChampion: number | null, banned: number[] = []) => (
+    <MatchDraft
+      catalog={demoCatalog}
+      draft={{
+        ...demoDraft,
+        role: "mid",
+        myChampion,
+        banned,
+        allies: [],
+        enemies: [],
+      }}
+    />
+  );
+  const view = render(draft(null));
+  await act(async () => {});
+  fireEvent.click(screen.getByRole("button", { name: "Топ" }));
+  await act(async () => {});
+  view.rerender(draft(103));
+  await act(async () => vi.advanceTimersByTimeAsync(200));
+  expect(
+    invoke.mock.calls.some(([, args]) => args.query.kind === "laneOpponents"),
+  ).toBe(false);
+  await act(async () => vi.advanceTimersByTimeAsync(300));
+  expect(invoke).toHaveBeenCalledWith("opgg_draft", {
+    query: expect.objectContaining({
+      kind: "laneOpponents",
+      position: "mid",
+      champion: "Ahri",
+    }),
+  });
+  expect(screen.getAllByText("210 игр")).toHaveLength(5);
+  expect(
+    invoke.mock.calls.filter(([, args]) => args.query.kind === "synergy"),
+  ).toHaveLength(0);
+  expect(
+    invoke.mock.calls.filter(([, args]) => args.query.kind === "analysis"),
+  ).toHaveLength(1);
+  expect(screen.getByText("231 игр")).toBeVisible();
+  expect(screen.queryByText("232 игр")).toBeNull();
+  view.rerender(draft(103, [1]));
+  expect(screen.getAllByText("210 игр")).toHaveLength(4);
+  view.rerender(draft(134));
+  expect(screen.queryByText("210 игр")).toBeNull();
+  await act(async () => vi.advanceTimersByTimeAsync(500));
+  expect(screen.getAllByText("210 игр")).toHaveLength(4);
+  view.rerender(draft(null));
+  await act(async () => {});
+  expect(screen.getByRole("heading", { name: "Мета" })).toBeVisible();
+  const requests = () =>
+    invoke.mock.calls.filter(([, args]) => args.query.kind === "meta").length;
+  expect(requests()).toBe(2);
+  await act(async () => vi.advanceTimersByTimeAsync(86400000));
+  expect(requests()).toBe(3);
+});
+
+test("draft shares champion data, isolates patches and retries expired entries", async () => {
+  vi.useFakeTimers();
+  invoke.mockResolvedValue({
+    ...data,
+    weak_counters: [{ champion_id: 1, play: 20, counter_win_rate: 0.6 }],
+    synergies: { jungle: [{ synergy_champion_id: 64, play: 10, win: 6 }] },
+  });
+  const query = {
+    kind: "synergy",
+    champion: "Ahri",
+    lane: "mid",
+    position: "jungle",
+    patch: "1.0",
+  };
+  const load = () => draftAnalysis("MIDDLE", "Ahri", query.patch);
+  await Promise.all([load(), load()]);
+  await load();
+  expect(invoke).toHaveBeenCalledTimes(1);
+  expect(cachedPairs(query)).toEqual([{ id: 64, games: 10, rate: 0.6 }]);
+  expect(
+    cachedPairs({
+      kind: "counters",
+      champion: "Ahri",
+      position: "mid",
+      patch: "1.0",
+    }),
+  ).toEqual([{ id: 1, games: 20, rate: 0.6 }]);
+  expect(cachedPairs({ ...query, patch: "2.0" })).toBeUndefined();
+  expect(cachedPairs({ ...query, position: "adc" })).toBeUndefined();
+  await vi.advanceTimersByTimeAsync(86400001);
+  expect(cachedPairs(query)).toBeUndefined();
+  await load();
+  expect(invoke).toHaveBeenCalledTimes(2);
+});
+
+test("counter picks survive hover changes until lock-in", async () => {
+  invoke.mockResolvedValue(
+    [103, 1, 134, 711, 157, 238].map((id) => ({
+      id,
+      rate: id === 238 ? 0.5 : 0.54,
+      games: id,
+    })),
+  );
+  const draft = {
+    ...demoDraft,
+    role: "mid",
+    banComplete: true,
+    enemies: [134, 157],
+    banned: [1],
+    allies: [{ champion: 711, locked: true, role: "top" }],
+  };
+  const page = (myChampion: number | null, locked = false) => (
+    <MatchDraft
+      catalog={demoCatalog}
+      draft={{ ...draft, myChampion, locked }}
+    />
+  );
+  const view = render(page(null));
+  fireEvent.click(screen.getByText("Выберите соперника"));
+  const options = within(screen.getByRole("group", { name: "Чемпионы" }));
+  expect(options.getAllByRole("button")[0]).toHaveTextContent(
+    demoCatalog.champions.find((c) => c.key === 134)!.name,
+  );
+  fireEvent.change(screen.getByLabelText("Поиск чемпиона"), {
+    target: { value: "Syndra" },
+  });
+  fireEvent.click(options.getByRole("button"));
+  expect(await screen.findByText("103 игр")).toBeVisible();
+  expect(invoke).toHaveBeenCalledWith("opgg_draft", {
+    query: expect.objectContaining({
+      kind: "laneOpponents",
+      id: 134,
+      position: "mid",
+    }),
+  });
+  expect(screen.getAllByText(/ игр$/)).toHaveLength(1);
+  view.rerender(page(103));
+  expect(screen.queryByText("Кого забанить")).toBeNull();
+  expect(screen.getByText("103 игр")).toBeVisible();
+  view.rerender(page(1));
+  expect(screen.getByText("103 игр")).toBeVisible();
+  view.rerender(page(103, true));
+  expect(screen.queryByText(/Кого пикнуть/)).toBeNull();
+  expect(screen.getByText("Лучшие союзники")).toBeVisible();
 });

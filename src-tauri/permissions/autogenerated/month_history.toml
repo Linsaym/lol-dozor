@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-month-history"
+description = "Enables the month_history command without any pre-configured scope."
+commands.allow = ["month_history"]
+
+[[permission]]
+identifier = "deny-month-history"
+description = "Denies the month_history command without any pre-configured scope."
+commands.deny = ["month_history"]

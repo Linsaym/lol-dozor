@@ -4,7 +4,8 @@ import champions from "./champions-ru.json";
 
 const cdn = "https://ddragon.leagueoflegends.com";
 const cacheKey = "dozor.catalog.v1";
-const updateInterval = 30 * 60 * 1000;
+const updateInterval = 6 * 60 * 60 * 1000;
+const checkedKey = cacheKey + ".checked";
 
 export interface Champion {
   id: string;
@@ -70,11 +71,23 @@ export function useCatalog() {
         AbortSignal.timeout(10000),
       ]);
       try {
+        const cached = cachedCatalog();
+        if (cached && cached.champions?.length > 100) {
+          const elapsed = Date.now() - Number(localStorage.getItem(checkedKey));
+          if (elapsed >= 0 && elapsed < updateInterval) {
+            setState("ready");
+            return;
+          }
+        }
         const [patch] = await json<string[]>("/api/versions.json", signal);
         if (!/^\d+\.\d+\.\d+$/.test(patch)) throw new Error("Unexpected patch");
-        const cached = cachedCatalog();
         if (cached?.patch === patch && cached.champions.length > 100) {
           setCatalog(cached);
+          try {
+            localStorage.setItem(checkedKey, String(Date.now()));
+          } catch {
+            /* Storage unavailable */
+          }
         } else {
           const base = `/cdn/${patch}/data/ru_RU`;
           const [champions, items] = await Promise.all([
@@ -104,6 +117,7 @@ export function useCatalog() {
           setCatalog(next);
           try {
             localStorage.setItem(cacheKey, JSON.stringify(next));
+            localStorage.setItem(checkedKey, String(Date.now()));
           } catch {
             // The catalog remains available for this session.
           }
@@ -114,7 +128,7 @@ export function useCatalog() {
       }
     };
     void refresh();
-    const interval = window.setInterval(refresh, updateInterval);
+    const interval = window.setInterval(refresh, 30 * 60 * 1000);
     return () => {
       controller?.abort();
       window.clearInterval(interval);
@@ -133,6 +147,29 @@ export function useSpells(patch: string, championId: string, demo: boolean) {
   }>();
   useEffect(() => {
     if (!championId || demo || spellCache.has(key)) return;
+    const storageKey = "dozor.spells." + championId;
+    try {
+      const cached = JSON.parse(localStorage.getItem(storageKey) ?? "null");
+      if (
+        cached?.key === key &&
+        Array.isArray(cached.spells) &&
+        cached.spells.length === 4 &&
+        cached.spells.every(
+          (s: Spell) =>
+            typeof s?.description === "string" &&
+            typeof s.name === "string" &&
+            typeof s.image === "string",
+        )
+      ) {
+        spellCache.set(key, cached.spells);
+        void Promise.resolve().then(() =>
+          setResult({ key, spells: cached.spells }),
+        );
+        return;
+      }
+    } catch {
+      /* Fetch malformed or missing entries again. */
+    }
     const controller = new AbortController();
     const signal = AbortSignal.any([
       controller.signal,
@@ -151,6 +188,11 @@ export function useSpells(patch: string, championId: string, demo: boolean) {
         }));
         if (controller.signal.aborted) return;
         spellCache.set(key, spells);
+        try {
+          localStorage.setItem(storageKey, JSON.stringify({ key, spells }));
+        } catch {
+          /* Memory cache remains available. */
+        }
         setResult({ key, spells });
       })
       .catch(() => {

@@ -1,0 +1,120 @@
+.mains {
+  margin-top: 23px;
+  container-type: inline-size;
+}
+.mains-empty,
+.mains-body {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  padding: 16px;
+  background:
+    linear-gradient(110deg, #352c24a6, transparent 55%), var(--surface);
+}
+.mains-empty {
+  width: 100%;
+  text-align: left;
+  color: var(--text);
+  border-style: dashed;
+  border-color: #68513e;
+  gap: 13px;
+  font-size: 15px;
+}
+.mains-empty:hover {
+  border-color: var(--copper);
+  background-color: var(--surface-raised);
+}
+.mains small {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.mains-empty small {
+  margin-top: 3px;
+}
+.mains-summary {
+  flex: 0 1 320px;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+.mains-summary > small {
+  color: var(--copper-light);
+}
+.mains-summary p {
+  margin-top: 7px;
+  font-size: 13px;
+  line-height: 1.45;
+}
+.mains-metrics {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-top: 10px;
+}
+.mains-metrics strong {
+  font-size: 24px;
+  letter-spacing: -0.04em;
+  line-height: 1.15;
+}
+.mains-ring {
+  width: 46px;
+  height: 46px;
+  border-radius: 50%;
+  background: var(--line);
+  mask: radial-gradient(closest-side, transparent 72%, black 76%);
+}
+.mains-record {
+  display: grid;
+  font-size: 13px;
+  gap: 4px;
+  font-weight: 650;
+  color: var(--green);
+}
+.mains-record span + span {
+  color: var(--red);
+}
+.mains-list {
+  flex: 1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-content: center;
+  align-self: stretch;
+  border-left: 1px solid var(--line);
+  padding-left: 18px;
+}
+.mains-list > span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 11px 4px 4px;
+  background: #191d1b;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  font-size: 13px;
+  font-weight: 600;
+}
+@container (max-width:620px) {
+  .mains-body {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+  }
+  .mains-summary {
+    flex: auto;
+  }
+  .mains-list {
+    border-left: none;
+    border-top: 1px solid var(--line);
+    padding: 12px 0 0;
+  }
+  .mains-metrics {
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .mains .section-heading {
+    flex-wrap: wrap;
+  }
+}
